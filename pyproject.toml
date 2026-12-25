@@ -1,0 +1,9 @@
+[project]
+name = "firmwarereversing"
+version = "0.1.0"
+description = "MSM8953 firmware reversing — PBL/BootROM emulation harness (harness/pbl_harness.py)"
+requires-python = ">=3.14"
+dependencies = [
+    "unicorn==2.1.4",
+    "capstone==5.0.9",
+]

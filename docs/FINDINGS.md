@@ -23,6 +23,9 @@
   — public CVE/QPSA triage for this chip family.
 - **[[Flash and delivery paths for MSM8953]]** — `flash_delivery_paths.md` — EDL / Firehose /
   unlock research. Answers whether a modified image can be written at all.
+- **[[PBL emulation plan for MSM8953]]** — `pbl_emulation_plan.md` — running the BootROM
+  off-device. Memory map, reset register contract, Sahara module map. Harness built;
+  first runs diverge at `0x117388` — see [[PBL emulation harness: first runs]].
 
 ## Target and boot chain
 
@@ -423,6 +426,84 @@ primitive on its own.
 > secure-world state. Turning that into code execution requires finding a receiving field that
 > is subsequently dereferenced or used as a length — which is not yet found.
 
+## PBL emulation harness: first runs
+
+> [!summary]
+> `harness/pbl_harness.py` (uv venv: unicorn 2.1.4 + capstone 5.0.9) boots the dump
+> through reset and into hardware init. Spec in [[PBL emulation plan for MSM8953]];
+> the raw dump now lives in `dumps/msm8953.bootrom.bin`.
+
+### What works
+
+- The reset contract (`--bootmode`, `--index`, `--bit5-clear`, `--warm`) reaches the
+  milestones in order: `0x100094` reset → `0x105910` bit5 full-init → `0x1100a4` stage-2
+  → `0x110004` MMU/cache disable → `0x1059e0` `pbl_ram_init` (step 6549), then continues.
+- Two read-side stubs were required to get past fatal hangs. Both are harness-side device
+  models, not PBL bugs:
+  - `STUB_AND {0x01816004: ~1}` — the PLL/clock busy bit never clears in emulation, so
+    the 1000-iteration poll at `0x116538` times out and raises the fatal event at
+    `pbl_hw_init.c:0x116` (caller `lr=0x103a20`, event code `r2=0x00078100`). With the
+    stub the loop clears normally at step 29247; milestones and stub writes stay
+    consistent across boot modes.
+  - `STUB_OR {0x0B12102C: 4}` — status bit polled by the `0x105910` path.
+- All 8 boot-mode values behaved identically before the stub fix — boot mode is not the
+  discriminator for that hang.
+- `get_ctx` = `0x105260` (literal `*0x105268 = 0x0021863c`). At the divergence the ctx is
+  mostly zeros; `+0x38` (the gate the fatal-event path checks at `0x103f80`) is 0 — it is
+  set only by `0x1107bc` (`mov r0,#1; str r0,[r4,#0x38]`), which is the `lr` that never
+  gets returned to (next section).
+- `pbl_ram_init` (`0x1059e0`) does **not** copy the `0x10d608` template into ctx: it calls
+  `0x10f000(ctx, template, 0)` (zero length) then `0x10f068(ctx, 0x78)`, which **zeros
+  the ctx** (writes observed at `0x10f0ac`).
+
+### Divergence: branches at `0x117388` fall through
+
+> [!warning]
+> Observed repeatedly in the harness; cause unresolved. Treat as a harness/Unicorn
+> artifact until explained — this is **not** established as PBL behaviour.
+
+Execution runs `0x1172ec … 0x117388` as an uninterrupted fall-through, then at `0x117388`:
+
+- bytes `1eff2fe1` = `0xE12FFF1E` = **unconditional `bx lr`** (dumped via `--break`, so
+  "predicated branch not taken" is ruled out);
+- `lr = 0x001107bc`, `cpsr = 0x600000d3` (T=0, ARM state);
+- the next executed PC is `0x0011738c` — fall-through, branch not taken.
+
+Execution then walks `0x117f60 → 0x117ffc` into SRAM/RAM, and every newly fetched
+unmapped page is auto-mapped and executed as `andeq r0,r0,r0` until the `--max-map 256`
+ceiling stops the run ("wild access").
+
+Two eliminations already done:
+
+- `--fix-bxlr` rewrites the site to `b 0x1107bc` (opcode `0xEAFFE50B`, confirmed in
+  memory at the break) — **still falls through to `0x11738c`**. So it is not `bx`-specific:
+  even a plain unconditional `b` fails at that site in harness context.
+- A fresh isolated Unicorn instance (no hooks, no MMU state) executes `bx lr` at the same
+  address to `0x1107bc` correctly.
+
+> [!question]
+> Open — why the site fails only in harness context. Candidates: the PBL's own page tables
+> at `0x200000` + `SCTLR.M` (but `--no-mmu`, which NOPs all 8 SCTLR writes, also falls
+> through), or stale translation-block caching. Unicorn's `SCTLR` cannot arbitrate: an
+> isolated `mcr`/`mrc` round-trip returned `0xc0000008` for a written `0x123`, and a
+> direct page-table-enable test threw `Unhandled CPU exception`. Whether Unicorn emulates
+> the ARM system MMU at all is unresolved.
+
+### Harness quirks (confirmed this session)
+
+- Unicorn 2 hands the raw `uc_mem_type` enum to unmapped hooks: **19 = read, 20 = write,
+  21 = fetch** (not 1/2/3). The wild march proves `21` = fetch: one fault per page with
+  exactly 1024 instructions between faults (one page of zero-word NOPs = `0x1000/4`),
+  fault address locked to the marching PC. An earlier label mapping tested `0..3` and
+  mislabeled every fault as "write"; fixed.
+- `--max-map N` (default 256) caps auto-mapped pages so a wild pointer cannot map the
+  address space forever. `--no-mmu`, `--fix-bxlr`, `--break`, `--watch`, `--full-trace`
+  are debug flags; `emu_start(entry, until)` requires `until != entry`.
+- A scan of page-aligned dword constants `0x400000–0x2000000` finds **no `0x00780000`**
+  (the QFPROM/eFuse base used on related SoCs), so fuses are not yet a modelled input —
+  any fuse read currently returns zeros. Caveat: a `movw`/`movt`-encoded base would not
+  appear as a dword literal.
+
 ## Live test candidates
 
 > [!info]
@@ -507,3 +588,7 @@ returning misleading success.
       devices and different loader availability.
 - [ ] Confirm EDL works on the exact handset and read back a partition byte-for-byte against
       the existing `/dev/mem` dump.
+- [ ] Explain why branches at `0x117388` fall through in the harness (unicorn-version
+      behaviour?) — every run past init dies there; see [[PBL emulation harness: first runs]].
+- [ ] Locate the packet RX/dispatch site (`0x106174`, `0x1061c4`, `0x10a070`) and pick the
+      EDL boot-mode value from `0x105fb8`'s Sahara responses.

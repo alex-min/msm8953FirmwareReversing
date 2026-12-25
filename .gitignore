@@ -1,6 +1,8 @@
 # Raw firmware images — OEM copyrighted blobs, keep local only.
 *.mbn
 *.img
+# BootROM/PBL dumps and other raw binary extracts (e.g. GPT, partition dumps)
+*.bin
 
 # Ghidra project state
 *.gpr
@@ -11,3 +13,7 @@ FWRE.*
 
 # Scratch
 *.tmp
+
+# Local Python env for the PBL emulation harness (harness/)
+.venv/
+__pycache__/
