@@ -10,10 +10,14 @@ from .address_map import ROM_ALIAS
 from .machine import build
 from .output import log
 from .run import NEVER, Instrumentation, RunState
+from .clocks import ClockController
 from .devices import DeviceModel
 
 REPO = Path(__file__).resolve().parent.parent.parent
 DUMP = REPO / "dumps" / "msm8953.bootrom.bin"
+# Board driver used to name the clock registers; optional.
+KERNEL_GCC = REPO.parent / "linux" / "drivers" / "clk" / "qcom" / "gcc-msm8953.c"
+GCC_BASE = 0x01800000
 
 USAGE = """\
     .venv/bin/python harness/pbl_harness.py
@@ -64,14 +68,35 @@ def parse_args(argv=None, description=""):
     return p.parse_args(argv)
 
 
+def build_models(args):
+    models = [DeviceModel()]
+    gcc = ClockController(GCC_BASE, "gcc")
+    # Branches the kernel driver does not list; evidence is the PBL's own
+    # enable-and-wait-for-CLK_OFF-clear at 0x116ef4 / 0x116f1c.
+    gcc.add_branch(0x0182602C, "sdcc1 block +0x2c (unlisted)")
+    gcc.add_branch(0x0182701C, "sdcc2 block +0x1c (unlisted)")
+    if KERNEL_GCC.exists():
+        nb, nr = gcc.load_kernel_driver(KERNEL_GCC)
+        log(f"  clocks: {nb} branches, {nr} generators from {KERNEL_GCC.name}")
+    else:
+        # Minimum the PBL touches, offsets as in gcc-msm8953.c.
+        for off, n in ((0x16004, "crypto_clk_src"), (0x42004, "sdcc1_apps_clk_src"), (0x43004, "sdcc2_apps_clk_src")):
+            gcc.add_rcg(GCC_BASE + off, n)
+        for off, n in ((0x42018, "gcc_sdcc1_apps_clk"), (0x4201C, "gcc_sdcc1_ahb_clk"),
+                       (0x43018, "gcc_sdcc2_apps_clk"), (0x4301C, "gcc_sdcc2_ahb_clk")):
+            gcc.add_branch(GCC_BASE + off, n)
+        log(f"  clocks: built-in minimum table ({KERNEL_GCC} not found)")
+    return models + [gcc]
+
+
 def main(argv=None):
     args = parse_args(argv, description=__doc__ or "Unicorn harness for the MSM8953 PBL dump (EDL/Sahara scope).")
     rom, image_len = image.load(args.dump, args.keep_fcse, args.no_mmu, args.patch_addr)
 
     uc = build(rom, args)
     state = RunState()
-    devices = DeviceModel()
-    inst = Instrumentation(args, state, devices)
+    models = build_models(args)
+    inst = Instrumentation(args, state, models)
     inst.install(uc)
 
     for note in image.NOTES:
@@ -93,7 +118,7 @@ def main(argv=None):
 
     state.pc_final = uc.reg_read(UC_ARM_REG_PC)
     state.sp_final = uc.reg_read(UC_ARM_REG_SP)
-    report.print_report(uc, state, args, devices, inst.md)
+    report.print_report(uc, state, args, models, inst.md)
     return 0
 
 

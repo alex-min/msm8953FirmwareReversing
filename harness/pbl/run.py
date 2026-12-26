@@ -39,7 +39,7 @@ from .address_map import (
     ROM_SIZE,
     ROM_TAIL_START,
 )
-from .devices import ACCESS_KIND, DeviceModel
+from .devices import ACCESS_KIND
 from .output import cstr, log
 
 # `until` must differ from the entry PC or Unicorn returns at once. It never
@@ -96,10 +96,10 @@ class Instrumentation:
     call install(). The per-instruction hook is always on because it carries
     the instruction budget, hang detection and milestone logging."""
 
-    def __init__(self, args, state, devices):
+    def __init__(self, args, state, models):
         self.args = args
         self.state = state
-        self.devices = devices
+        self.models = list(models)
         self.md = Cs(CS_ARCH_ARM, CS_MODE_ARM)
         self.md.detail = True
         self.trace_range = self._parse_trace_range(args.trace_range)
@@ -124,7 +124,8 @@ class Instrumentation:
             | UC_HOOK_MEM_FETCH_UNMAPPED,
             self.on_unmapped,
         )
-        self.devices.install(uc)
+        for m in self.models:
+            m.install(uc)
         if not self.args.no_pbl_log:
             uc.hook_add(UC_HOOK_CODE, self.on_pbl_log, begin=RAM_EVENT_LOG_FN, end=RAM_EVENT_LOG_FN)
         if self.flush_tb_addrs:
@@ -138,7 +139,8 @@ class Instrumentation:
     def on_code(self, uc, address, size, _user):
         st = self.state
         st.n += 1
-        self.devices.before_instruction(uc)
+        for m in self.models:
+            m.before_instruction(uc)
         self._note_pc(address)
         self._note_first_leaves(uc, address)
         if self.args.full_trace:

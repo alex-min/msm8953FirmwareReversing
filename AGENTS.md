@@ -79,10 +79,17 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   The harness NOPs that write by default (`--keep-fcse` restores it). Don't
   re-diagnose `0x117388`/`0x117310` as PBL behaviour: `0x117310` is the generic
   `wait_for_bit(addr, mask)` (max 1000 timer ticks).
-- Hooks fire *before* the access completes: a `mem_write` done inside a read hook
-  is not seen by the load that triggered it, only by the next one. Stub registers
-  therefore come in three kinds (`devices.py`): OR-on-read, AND-on-read,
-  self-clear-on-write.
+- Hooks fire *before* the access completes: a `mem_write` done inside a hook is
+  not seen by the access that triggered it, only by the next one. Peripheral
+  models therefore settle registers at the next instruction boundary
+  (`pbl/model.py`: `install`, `before_instruction`, `describe`).
+- Clocks are a real model, not stubs (`pbl/clocks.py`): semantics from the
+  kernel's `drivers/clk/qcom/clk-branch.h` (CBCR `ENABLE`=bit0, `CLK_OFF`=bit31)
+  and `clk-rcg2.c` (CMD_RCGR `UPDATE`=bit0 self-clears; CFG/M/N/D at +4/8/c/10);
+  names parsed from `../linux/drivers/clk/qcom/gcc-msm8953.c` (offsets relative
+  to GCC base 0x01800000). `wait_for_bit` at `0x117310` returns 1 when the bit is
+  **clear** — the PBL waits for `CLK_OFF` to clear and `UPDATE` to self-clear.
+  Use `../linux` (MSM8953 kernel tree) as the reference for any peripheral.
 - `ctx+0x38 == 1` is the PBL's **fatal flag**, not a gate to reach: the next
   `0x103e8c(file, code, arg, line)` call then wipes RAM and hangs at `0x100258`
   (crash dump). The PBL has **no UART** — `0x103e8c` writes a 5-entry RAM event

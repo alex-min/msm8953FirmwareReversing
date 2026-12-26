@@ -6,12 +6,12 @@ from .address_map import CTX_ADDR, CTX_FATAL_OFF, RAM_EVENT_LOG_FN, ROM_BASE, RO
 from .output import hexdump, log, words
 
 
-def print_report(uc, state, args, devices, md):
+def print_report(uc, state, args, models, md):
     _header(state, args)
     _pbl_log(state)
     _milestones(state)
     _auto_mapped(state)
-    _stubs(devices)
+    _models(models)
     _context(uc)
     for spec in args.peek:
         addr_s, len_s = spec.split(":")
@@ -79,12 +79,13 @@ def _auto_mapped(state):
             _row(f"{key[0]:#010x}  FAILED: {val}")
 
 
-def _stubs(devices):
-    if not devices.hits:
+def _models(models):
+    rows = [(addr, hits, what) for m in models for addr, hits, what in m.describe()]
+    if not rows:
         return
-    _section("stub-device accesses")
-    for addr, hits, what in devices.describe():
-        _row(f"{addr:#010x}  ({hits} hit(s), {what})")
+    log("peripheral models    :")
+    for addr, hits, what in sorted(rows):
+        _row(f"{addr:#010x}  ({hits} write(s), {what})")
 
 
 def _context(uc):
