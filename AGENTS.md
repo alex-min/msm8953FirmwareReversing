@@ -63,14 +63,32 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   prior annotations survive. Local capstone scans over the dump are the reliable
   cross-check: literal pool is `addr + 8 + disp` in ARM mode.
 - Raw images now live in `dumps/` (moved from the repo root); the harness lives in
-  `harness/pbl_harness.py`, run as `.venv/bin/python harness/pbl_harness.py --steps N`
+  `harness/pbl/` (one job per module: `address_map`, `image`, `machine`, `devices`,
+  `run`, `report`, `cli`), run via the thin launcher
+  `.venv/bin/python harness/pbl_harness.py --steps N`
   (deps declared in `pyproject.toml`). The Ghidra project holds its own imported copy of
   `tz.mbn`, so re-opening `FWRE.gpr` should not need the original path — a re-import
   would use `dumps/tz.mbn`.
 - Unicorn 2 hands unmapped hooks the raw `uc_mem_type` enum: **19/20/21** =
-  read/write/fetch, not 1/2/3. Harness blocker: branches at ROM `0x117388` fall through
-  to the next instruction (`--fix-bxlr` too) — harness/Unicorn issue, **not** a PBL
-  finding; see FINDINGS, "PBL emulation harness: first runs".
+  read/write/fetch, not 1/2/3.
+- The "ghost walk" (every branch after `0x110478` falling through, no register
+  effect, hooks reporting ROM PCs while nothing executes) was a **Unicorn artifact,
+  not a PBL finding**: QEMU 2.x adds FCSEIDR (`mcr p15,0,r0,c13,c0,0`, the first
+  instruction of the `0x110478` function, carrying stale `r0=0x204801`) to every
+  VA < 0x02000000 without masking to bits 31:25, so fetches read `0x204801+PC`.
+  The harness NOPs that write by default (`--keep-fcse` restores it). Don't
+  re-diagnose `0x117388`/`0x117310` as PBL behaviour: `0x117310` is the generic
+  `wait_for_bit(addr, mask)` (max 1000 timer ticks).
+- Hooks fire *before* the access completes: a `mem_write` done inside a read hook
+  is not seen by the load that triggered it, only by the next one. Stub registers
+  therefore come in three kinds (`devices.py`): OR-on-read, AND-on-read,
+  self-clear-on-write.
+- `ctx+0x38 == 1` is the PBL's **fatal flag**, not a gate to reach: the next
+  `0x103e8c(file, code, arg, line)` call then wipes RAM and hangs at `0x100258`
+  (crash dump). The PBL has **no UART** — `0x103e8c` writes a 5-entry RAM event
+  ring; the harness taps it as `PBL-LOG`. Strings name the modules:
+  `pbl_{auth,error_handler,flash_sdcc,flash,hw_init,mc,ram_init,sahara}.c`,
+  `pbl_elf_loader.c`, `pbl_timer.c`.
 
 ## Git
 
