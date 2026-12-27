@@ -2566,8 +2566,10 @@ returning misleading success.
       sync `0x86541400` → svc_dispatch `0x86542200` → wrapper `0x86584d88` → dispatcher
       `0x86582c70`, syscall # in `x0`). The table is now enumerated: two bounds-checked jump
       tables (`0x865e9e80` ×11, `0x865e9ab8` ×121) giving **~73 real handlers**, each reading TA
-      args from the `x19` block. Next: walk those handlers and audit per-syscall argument
-      validation (the historical QSEE bug class). Drivable in the lift via `--into-qsee` plus a
+      args from the `x19` block. The shared pointer gate `0x8658850c` is sound (region membership
+      + `ptr+size` overflow check), so the classic unvalidated-pointer bug is mitigated at the
+      common path. Residual audit targets: handlers that skip the gate, validate one field but
+      deref another, size-mismatch, or TOCTOU. Drivable in the lift via `--into-qsee` plus a
       crafted S-EL0 context, the EL3 `--audit-dispatch` technique one EL down.
 - [~] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. **Dynamic whole-table pass done** (`tz_lift.py

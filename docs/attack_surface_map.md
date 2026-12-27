@@ -280,14 +280,33 @@ ldr  x15, [0x865e9ab8, w10, lsl #3] ; br x15
 Net: **~73 real QSEE syscall handlers** (62 + 11), each reading TA-controlled arguments from the
 `x19` block. That is the concrete S-EL0→S-EL1 attack surface to audit.
 
+### The shared argument validator `0x8658850c` is sound
+
+Sampling handlers (`-67`/`0x8658346c`, `-66`/`0x865834c4`, `-56`/`0x86583600`, …) shows a
+consistent shape: load a TA argument (`ldr x0, [x19]` / `[x19+0x20]`), then call
+`0x8658850c(ptr, size, task_ctx = [0x86615…+0x6e0], type, flags)` and **bail to an error path if
+it returns 0** (`cbz w0, <fail>`). `0x8658850c` is a real pointer-range validator, not a stub:
+
+- rejects `size == 0`;
+- **checks `ptr + size` for 64-bit wraparound** — `cmn x19, x22; cset w10, hs; tbnz` rejects the
+  overflow case, closing the `ptr+len` integer-overflow class;
+- requires `[ptr, ptr+size)` to lie inside a permitted region: a task-relative region
+  (`task_ctx+0x278`), two global regions (`0x86611d68`, `0x86611c50`) checked via `0x865884a8`, a
+  region-id check (`0x8657fe54` on `[task_ctx+0x30]`), or an explicit `[base, base+len]` window
+  (`[task_ctx+0x218]`, `[task_ctx+0x220]`) with a `cmp`/`ccmp` containment test.
+
+So the common path for a TA-supplied pointer **is** validated for membership and overflow before
+use — the classic QSEE unvalidated-pointer bug is mitigated at this gate.
+
 > [!caution]
-> **This is a surface map, not a finding.** The dispatch is bounds-checked, so the tables
-> themselves are not the bug. No individual syscall has been audited. The point worth the next
-> session: walk the ~73 handlers and, for each, check how the `[x19+…]` arguments (pointers,
-> lengths, handles handed from S-EL0) are validated before use — the historical QSEE bug class.
-> The context-switch helper `0x8658cf04` and the per-TA context block at `0x86602d9c` are the
-> state to understand first. Nothing here is a vulnerability until a specific syscall is shown to
-> mishandle a caller argument.
+> **Surface map plus an initial gate assessment — not a cleared surface and not a finding.** The
+> dispatch is bounds-checked and the shared pointer gate `0x8658850c` is sound, but that does not
+> clear the ~73 handlers. The residual audit targets are the ways around the gate: (1) a handler
+> that uses a `[x19+…]` value as a pointer **without** calling `0x8658850c` first, or that
+> validates one field and dereferences another; (2) a **size mismatch** — validating `N` bytes
+> then reading/writing more; (3) **TOCTOU** — validate, then the value is re-read or the TA
+> remaps before use. Each unaudited handler must be walked for these. Nothing here is a
+> vulnerability until a specific handler is shown to mishandle a caller argument.
 
 > [!note]
 > The harness can reach this body: `tz_lift.py --into-qsee` already runs QSEE cold-init past the
