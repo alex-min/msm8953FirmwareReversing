@@ -2132,18 +2132,33 @@ returning misleading success.
 
 ## Next steps
 
+> [!success]
+> **Emulation track (2026-12-27) — done and documented in
+> [[EL3 emulation strategy for MSM8953]].** Settled empirically that Unicorn 2.x cannot
+> execute AArch64 EL3 (`harness/el3_probe.py`); built the capstone helper `harness/mbn.py`
+> and the userspace lift `harness/tz_lift.py`; downloaded and SHA-256-verified the stock
+> images into `dumps/`; derived the SBL1→TZ handoff contract and full EL3 MMU/stack
+> bring-up; and **confirmed the central `x20` finding in execution** (Live Test #1). Chosen
+> dynamic path: QEMU **system** (spec written, not yet installable offline); the Unicorn
+> lift is the offline stand-in and already traces cold init to its first hard-stop (an APCC
+> handshake poll at `0x0b1c0858`).
+
 - [ ] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. Prioritise `0x86502420` (uses `[x20+0xf8]`, `[x20+0x100]`,
       `[x20+8]`), `0x8650247c` (offsets `0x8,0x10,0x18,0x20,0x40` copied into an allocated
       object), `0x8650257c` (two caller args into indirect callbacks), and the copy/zero
-      helpers `0x8650532c` / `0x86505478` for length validation.
+      helpers `0x8650532c` / `0x86505478` for length validation. *(Now runnable in the lift:
+      `tz_lift.py --dispatch <idx>` exercises a handler with a chosen `x20`/`x28`.)*
 - [ ] Resolve the two 64→32 truncation sites at `0x865025d0` / `0x865025e8` and check whether
       their results feed later range checks.
-- [ ] Confirm which handset this is — `daisy` / `sakura` / `whyred` / `rosy` map to different
-      devices and different loader availability.
+- [x] Confirm which handset this is — **sakura** (Redmi 6 Pro); stock images in `dumps/`
+      hash byte-identical to the recorded values.
 - [ ] Confirm EDL works on the exact handset and read back a partition byte-for-byte against
       the existing `/dev/mem` dump.
-- [ ] Explain why branches at `0x117388` fall through in the harness (unicorn-version
+- [~] Explain why branches at `0x117388` fall through in the harness (unicorn-version
       behaviour?) — every run past init dies there; see [[PBL emulation harness: first runs]].
+      Narrowed: the AArch64 probe shows Unicorn's guest MMU-enable throws `UC_ERR_EXCEPTION`
+      at both EL1 and EL3 even for an identity map, so the system MMU is not usable — a
+      cross-ISA data point consistent with a page-table-related cause.
 - [ ] Locate the packet RX/dispatch site (`0x106174`, `0x1061c4`, `0x10a070`) and pick the
       EDL boot-mode value from `0x105fb8`'s Sahara responses.
