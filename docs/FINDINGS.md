@@ -2223,6 +2223,44 @@ reaches SBL1 with 7 GOs, and the `STUB_AND`/extra-RCG additions do not perturb i
 **Fuse dump** lives at `dumps/qfprom.bin` (gitignored — device-unique, potential
 keys/serials; never committed).
 
+### What the PBL actually reads from the fuses (consumption trace, 2026-12-27)
+
+With the real fuses loaded, a read-hook over the whole fuse region `0x000A0000`–`0x000A6FFF`
+records every distinct fuse word the boot consumes and the PC that reads it. Result: **17
+distinct words, all read by the PBL** (none by SBL1 in this window). This maps the device
+fuses onto the boot's trust decisions — the point of loading real fuses.
+
+> [!danger]
+> The fuse **values** are device-unique secrets (this is the maintainer's own device). Only
+> the offsets, widths, reader PCs and inferred roles are recorded here — **never the values**.
+> Reproduce locally with the read-hook; do not paste fuse contents into committed notes.
+
+Boot-config words (already understood, see [[Real QFPROM fuses boot the PBL to SBL1
+(`--qfprom`, 2026-12-27)]]): `0xa2090` (the "bit0 must be 0" gate, read at `0x1000f4`),
+`0xa601c` (bit3 selects the boot-mode register, `0x1052a8`), `0xa602c` (boot mode / index,
+`0x10018c`), `0xa606c`, plus `0xa6034`/`0xa607c`/`0xa6080`/`0xa60b0` config words read in the
+hw-init region `0x109e10`–`0x10b924`.
+
+The notable structure is a **gated 256-bit device-unique block**:
+
+- Eight consecutive 32-bit fuse words `0xa60c8`–`0xa60e4` (256 bits of high-entropy data) are
+  read one pair at a time by the loader at bootrom `0x0010b7b8`–`0x0010b874`, and each 64-bit
+  pair is handed to the 8-byte copy helper `0x0010f450` (`r0 = r4 + idx*8` destination,
+  `r2 = 8` length) — i.e. the PBL copies a 256-bit secret from fuses into a RAM buffer `r4`,
+  four 64-bit stores.
+- The load is **gated**: `0x0010b7c0`–`0x0010b7d0` reads the per-index fuse config word at
+  `[0xa6000 + idx*4 + 0x30]` and tests **bit 4** (`ubfx r1,r1,#4,#1`); if clear it skips the
+  256-bit copy (`beq 0x10b878`). So a fuse bit controls whether this secret is provisioned.
+- A single 32-bit word `0xa60a8` is read separately at `0x0010b8c8`.
+
+> [!caution]
+> **Lead, not a vulnerability.** A 256-bit device-unique secret copied into a RAM buffer at
+> boot is attack-surface-relevant *if* that buffer persists and lies within a later read
+> primitive's reach (cf. [[peek — arbitrary read]] in the Firehose programmer). That would
+> require pinning the destination `r4` address, its lifetime, and whether it is within the
+> peek range — none of which is established here. Do not upgrade this to a disclosure path
+> without that evidence; it is recorded as a lead.
+
 ### x20 audit: dynamic whole-table cross-check (`--audit-dispatch`, 2026-12-27)
 
 This is the dynamic complement to [[x20 audit: first pass]] and [[Central finding: TZ
@@ -2264,6 +2302,16 @@ write. **Still no exploit.**
 > The lead worth a closer look is `0x0b`'s 537-byte read loop: confirm statically whether
 > its length is caller-controlled and bounded (a potential over-read), which this probe
 > cannot settle on its own.
+
+> [!tip]
+> **`0x0b` lead resolved — fixed length, and gated.** Static read of the handler
+> (`0x865021c4`): it takes `x25 = [x20+8]` (the caller pointer), and only if the check at
+> `0x865057c0` passes (`cbz w11, 0x86502714` skips otherwise) calls the copy `0x86505000`
+> with `x0 = x25` (source), `x1 = w3 = 0x210` — a **constant** `0x210` (528) byte length, not
+> a caller value. So the 537 nested reads are a fixed-length, gated copy *from* the caller
+> address into a TZ buffer; there is no caller-controlled length and so no length-driven
+> over-read. This is the [[`tz_copy_caller_struct` puts 72 bytes of EL1 data into TZ context]]
+> shape at a larger fixed size. Still a read, still bounded — no new primitive.
 
 ## Live test candidates
 
