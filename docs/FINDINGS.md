@@ -2463,12 +2463,27 @@ returning misleading success.
 > demonstrably runs **PBL auth → (SBL1→TZ handoff contract) → EL3 cold init → QSEE S-EL1
 > cold init**, the TZ side executing end to end in emulation.
 
-- [ ] Audit every handler that touches `[x20 + N]` for anything beyond
-      compare-and-write-constant. Prioritise `0x86502420` (uses `[x20+0xf8]`, `[x20+0x100]`,
-      `[x20+8]`), `0x8650247c` (offsets `0x8,0x10,0x18,0x20,0x40` copied into an allocated
-      object), `0x8650257c` (two caller args into indirect callbacks), and the copy/zero
-      helpers `0x8650532c` / `0x86505478` for length validation. *(Now runnable in the lift:
-      `tz_lift.py --dispatch <idx>` exercises a handler with a chosen `x20`/`x28`.)*
+- [~] Audit every handler that touches `[x20 + N]` for anything beyond
+      compare-and-write-constant. **Dynamic whole-table pass done** (`tz_lift.py
+      --audit-dispatch`, see [[x20 audit: dynamic whole-table cross-check (`--audit-dispatch`,
+      2026-12-27)]]): only `0x06`/`0x07`/`0x0b` follow the caller pointer, all reads, none
+      writing through it; `0x0b`'s copy is a fixed `0x210` behind a gate. Remaining as a
+      static task: the cold-handler probe's floor does not exercise gated write paths, so
+      still confirm `0x8650247c` (offsets copied into an allocated object), `0x8650257c` (two
+      caller args into indirect callbacks), and the copy/zero helpers `0x8650532c` /
+      `0x86505478` for length validation on their post-cold-init paths.
+- [ ] **Workable harness task 1:** model the SBL1 block-device detection that fills
+      `handle[0xdc]`, so the chunked-transfer loop at `0x08041f3e` gets a non-zero max
+      transfer and SBL1 boots through (see the zero-size-loop correction above). The field is
+      never written in the current boot — find the detection branch the harness skips.
+- [ ] **Workable harness task 2:** drive SMCs into QSEE *after* cold-init. `--audit-dispatch`
+      enters handlers cold; a post-cold-init entry (snapshot the QSEE park state, set up an
+      EL3 SMC trap frame, invoke the dispatcher) would exercise state-dependent handler paths
+      the cold probe cannot.
+- [ ] **Lead from the fuse trace:** pin the destination `r4` of the PBL's 256-bit fuse-secret
+      copy (`0x10b7b8`), its lifetime, and whether it falls within the Firehose peek range —
+      the open question behind [[What the PBL actually reads from the fuses (consumption
+      trace, 2026-12-27)]].
 - [ ] Resolve the two 64→32 truncation sites at `0x865025d0` / `0x865025e8` and check whether
       their results feed later range checks.
 - [x] Confirm which handset this is — **sakura** (Redmi 6 Pro); stock images in `dumps/`
