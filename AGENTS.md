@@ -14,8 +14,15 @@ All research notes live in `docs/`.
 - `docs/trustzone_vulnerability_inventory.md` — public CVE/QPSA triage.
 - `docs/pbl_emulation_plan.md` — BootROM harness spec: memory map, reset register contract,
   Sahara module map.
+- `docs/el3_emulation_strategy.md` — whether/how to emulate the EL3 firmware. Settles
+  empirically that Unicorn 2.x does not execute AArch64 EL3; ranks strategies; carries the
+  executed SBL1→TZ handoff contract and the cold-start device-dependency order.
 - `harness/pbl_harness.py` — the Unicorn BootROM harness built from that spec; run status
   lives in FINDINGS, section "PBL emulation harness: first runs".
+- `harness/el3_probe.py` — standalone Unicorn probe behind the EL3 strategy note
+  (`.venv/bin/python harness/el3_probe.py`; needs `keystone-engine`). No firmware required.
+- `harness/mbn.py` — capstone ELF helper for the `.mbn` images (VA read/disasm/word-search);
+  the independent cross-check tool, used for the handoff derivation.
 
 Where notes disagree, `docs/FINDINGS.md` wins — it carries the later corrections.
 
