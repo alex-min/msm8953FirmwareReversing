@@ -2064,6 +2064,23 @@ Method: kernel module that sets `x20` to a known scratch address, issues an SMC 
 answers, and checks whether the value TZ read came from that address. A one-shot confirmation
 that makes the rest trustworthy.
 
+> [!success]
+> **Answered in emulation, no device needed.** `harness/tz_lift.py --dispatch <idx>` jumps
+> to the dispatcher at `0x86501c20` with `x20` pointing at a sentinel-filled buffer and logs
+> every access to it. The per-handler offsets recorded by the static `x20` audit are
+> reproduced **in execution**:
+>
+> | dispatch index | handler | observed `[x20+N]` reads |
+> | --- | --- | --- |
+> | `0x19` | `0x86502398` | `+0x8`, `+0x0` |
+> | `0x1d` | `0x86502420` | `+0xf8`, `+0x100`, `+0x8` |
+> | `0x21` | `0x8650247c` | `+0x20`, `+0x18`, `+0x10`, `+0x8`, `+0x40` |
+>
+> These match the [[x20 audit: first pass]] table exactly. So TZ does dereference the
+> caller-supplied `x20` at the documented offsets — the inference the whole analysis rests on
+> is confirmed. (The lift runs at EL1 with EL3 faked; it proves the *dereference*, not the
+> live doorbell/CPU gating, which is Test 2.)
+
 ### 2. Mailbox doorbell gate — is the primitive usable?
 
 > [!danger]
