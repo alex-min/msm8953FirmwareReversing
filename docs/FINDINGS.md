@@ -2218,12 +2218,27 @@ TX FIFO; `reg[0x44]` then programs to 64; overridable via `PBL_UART_FIFO_CODE`),
 empty, `+0xb4` reads ready. TX bytes are discarded (`PBL_UART_TRACE=1` logs them).
 
 > [!success]
-> With the model the `0x08041f3e` spin executes **0** times, the 15 console writes complete, and
-> SBL1 runs far past the old wall (to `0x08027xxx`) into a large memory-init sequence. The next
-> stop is **not** a firmware wall: that init legitimately touches 256 fresh 4 KB pages (a 1 MB
-> fill at stride 4096), which hits the harness's `--max-map 256` "wild access" safety cap. SBL1
-> runs need the cap raised (`--max-map 0`). `pbl_smoke.py` still reaches the SBL1 entry on both
-> boot paths — no regression.
+> With the model the `0x08041f3e` spin executes **0** times and SBL1 runs ~530 K instructions
+> on (with `--max-map 0`; its memory init legitimately touches >256 pages), emitting its genuine
+> Qualcomm boot console over UART1 — captured with `PBL_UART_TRACE=1`:
+>
+> ```
+> S - QC_IMAGE_VERSION_STRING=BOOT.BF.3.3-00228
+> S - IMAGE_VARIANT_STRING=JAASANAZA
+> S - OEM_IMAGE_VERSION_STRING=c3-miui-ota-bd116.bj
+> S - Boot Config, 0x000000e1
+> B - 0 - PBL, Start ... PBL, End
+> B - 0 - SBL1, Start
+> B - 0 - pm_device_init, Start
+> B - 0 - SPMI Fatal: SPMI bus busy      (x8)
+> B - 0 - Error code 8 at boot_error_handler.c Line 555
+> ```
+>
+> So the real boot image runs end-to-end through PBL→SBL1 in the harness, and the `0x002244dc`
+> self-loop is SBL1's **`boot_error_handler`** halt, not a mysterious RAM wait. The next frontier
+> is now exact: **`pm_device_init` faults because the SPMI bus (PMIC arbiter) reads busy**
+> (`spmi@200f000` in the DT; SBL1 looks up `pmic_arb_base_addr` from config). `pbl_smoke.py`
+> still reaches the SBL1 entry on both boot paths — no regression.
 
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
@@ -2630,11 +2645,16 @@ returning misleading success.
       path; SBL1 now runs ~530k instructions past the wall, drains 1110 console bytes, and parks
       at `0x002244dc` (next frontier below). SBL1 runs need `--max-map 0` (its memory init touches
       >256 pages).
-- [ ] **SBL1 next frontier — the `0x002244dc` RAM wait loop.** With the UART fixed and
-      `--max-map 0`, SBL1 reaches a `b .`-style self-loop at `0x002244dc` in RAM-resident code
-      (which drives SBL1 by calling its helpers, e.g. the return to `0x2244e4` from `0x08041810`).
-      Characterise what the loop polls — likely a flag/hardware event/second-core signal the
-      harness does not provide — and model it or document the dependency.
+- [ ] **SBL1 next frontier — model the SPMI PMIC arbiter (and PM8953 behind it).** The
+      `0x002244dc` self-loop is SBL1's `boot_error_handler` (`boot_error_handler.c:555`, error
+      code 8), reached because `pm_device_init` logs `SPMI Fatal: SPMI bus busy` ×8 then aborts
+      (see the UART boot-log success block). The SPMI PMIC arbiter (`spmi@200f000`, regions
+      core `0x0200f000` / cnfg `0x0200a000` / chnls `0x02400000` / obsrvr `0x02c00000`) is
+      unmodelled, so the arbiter busy/status poll never clears. Next: find SBL1's arbiter
+      busy-check register (the `SPMI bus busy` string is at VA `0x0802de8c`; the base comes from
+      the `pmic_arb_base_addr` config), model the arbiter to report the bus ready and acknowledge
+      channel transactions, then expect to model enough of the PM8953 PMIC that `pm_device_init`
+      completes. This is a multi-peripheral effort (arbiter + PMIC register responses).
 - [x] **Workable harness task 2 (done):** exercise handlers *after* EL3 cold-init.
       `tz_lift.py --audit-dispatch-warm` runs cold-init to the S-EL1 handoff before each
       handler; result matches the cold sweep and still shows no write through a caller
