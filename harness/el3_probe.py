@@ -362,13 +362,61 @@ def probe_exception_delivery(rep):
         rep.add("G", "smc", "FAULT", str(e))
 
 
+def probe_smc_lift(rep):
+    rep.section("H. SMC-lift feasibility (service in hook, resume at EL1)")
+    # The recommended strategy: run handler logic at EL1 and emulate the EL3
+    # monitor in Python. Prove the cycle works -- catch SMC, read SMCCC args,
+    # write a result, resume -- with a synthetic stub (no tz.mbn needed).
+    uc = new_uc()
+    uc.mem_map(CODE & ~0xFFF, 0x4000)
+    # x0=func-id, x1=arg; smc; then x2 = x0 (the monitor's result) + 1
+    code, _ = KS.asm("movz x0, #0x55; movz x1, #0xAA; smc #0; add x2, x0, #1", CODE)
+    blob = bytes(code)
+    uc.mem_write(CODE, blob)
+    end = CODE + len(blob)
+    state = {"serviced": 0, "args": None, "stopped_at": 0}
+
+    def on_intr(uc_, intno, user):
+        pc = uc_.reg_read(A.UC_ARM64_REG_PC)
+        # Unicorn fires the hook with PC already advanced one instruction past
+        # the SMC, so the trapping instruction is at pc-4.
+        prev = bytes(uc_.mem_read(pc - 4, 4))
+        if prev == b"\x03\x00\x00\xd4":  # smc #0
+            state["args"] = (uc_.reg_read(A.UC_ARM64_REG_X0), uc_.reg_read(A.UC_ARM64_REG_X1))
+            state["serviced"] += 1
+            state["stopped_at"] = pc
+        uc_.emu_stop()
+
+    uc.hook_add(UC_HOOK_INTR, on_intr)
+    try:
+        pc = CODE
+        # outer loop: run, service any SMC, resume (PC is already past the smc)
+        for _ in range(4):
+            uc.emu_start(pc, end)
+            pc = uc.reg_read(A.UC_ARM64_REG_PC)
+            if state["serviced"] == 1 and pc == state["stopped_at"]:
+                # monitor computes a result from the args and writes it to x0
+                fid, arg = state["args"]
+                uc.reg_write(A.UC_ARM64_REG_X0, 0x1000 + fid)  # synthetic result
+                state["stopped_at"] = -1  # consume so we don't re-enter
+                continue
+            break
+        x2 = uc.reg_read(A.UC_ARM64_REG_X2)
+        ok = state["serviced"] == 1 and state["args"] == (0x55, 0xAA) and x2 == 0x1000 + 0x55 + 1
+        rep.add("H", "SMC serviced + resumed", "OK" if ok else "MISMATCH",
+                f"args={state['args']} result->x0, post-resume x2={x2:#x} (expect {0x1000+0x55+1:#x})")
+    except UcError as e:
+        rep.add("H", "SMC lift", "FAULT", str(e))
+
+
 def main():
     import unicorn
     print("Unicorn EL3 feasibility probe")
     print(f"unicorn {unicorn.__version__}  cpu-model MAX")
     rep = Report()
     for fn in (probe_reset_el, probe_named_regs, probe_cp_regs, probe_guest_msr,
-               probe_mmu, probe_mmu_el1, probe_eret, probe_exception_delivery):
+               probe_mmu, probe_mmu_el1, probe_eret, probe_exception_delivery,
+               probe_smc_lift):
         try:
             fn(rep)
         except Exception as e:
