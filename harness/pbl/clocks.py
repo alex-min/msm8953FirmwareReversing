@@ -5,14 +5,19 @@ Semantics come from the kernel's generic Qualcomm clock code:
   clk-branch.h / clk-branch.c
       CBCR: CLOCK_ENABLE = bit 0, CLK_OFF = bit 31. An enabled, settled branch
       reads CLK_OFF = 0; a disabled one reads CLK_OFF = 1.
+      A *voted* branch (`halt_check = BRANCH_HALT_VOTED` with a separate
+      `clkr.enable_reg` + `clkr.enable_mask`) is enabled by writing that shared
+      enable register instead, and only its `halt_reg` bit 31 is read back --
+      bit 0 of the halt register is never written for it, so enabled-ness has
+      to be taken from the enable register's mask bit.
   clk-rcg2.c (update_config, clk_rcg2_is_enabled)
       CMD_RCGR (+0x0): UPDATE = bit 0 -- software sets it, hardware clears it
       once CFG/M/N/D have been taken; ROOT_EN = bit 1; ROOT_OFF = bit 31.
       CFG_RCGR +0x4, M +0x8, N +0xc, D +0x10.
 
 That is exactly the handshake the PBL drives (wait_for_bit at 0x117310): for a
-branch it writes |1 and waits for bit 31 to clear; for a generator it writes
-|1 to CMD_RCGR and waits for bit 0 to clear. A model built from these rules
+branch it writes |1 and waits for bit 31 to clear; for a generator it writes |1
+to CMD_RCGR and waits for bit 0 to clear. A model built from these rules
 replaces the per-register stubs.
 
 The address -> name table is parsed from the kernel's board driver
@@ -27,9 +32,22 @@ import re
 import struct
 from pathlib import Path
 
-from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+from unicorn import UcError, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 
 from .model import Model
+
+
+def _read32(uc, address):
+    """A 32-bit read that treats an unmapped page as all-zero (reset value).
+
+    `settle()` runs inside hooks, where `uc.mem_read` raises instead of
+    tripping the harness's on-demand page mapper -- so a shared enable
+    register whose page the PBL has not touched yet must read as 0.
+    """
+    try:
+        return struct.unpack("<I", bytes(uc.mem_read(address, 4)))[0]
+    except UcError:
+        return 0
 
 CLK_ENABLE = 1 << 0
 CLK_OFF = 1 << 31
@@ -48,21 +66,43 @@ def _offset(block, field):
     return int(m.group(1), 16) if m else None
 
 
+def _enable_mask(block):
+    """The bit a branch's `clkr.enable_mask` sets in its shared enable reg."""
+    m = re.search(r"\.enable_mask\s*=\s*BIT\((\d+)\)", block)
+    if m:
+        return 1 << int(m.group(1))
+    m = re.search(r"\.enable_mask\s*=\s*" + _OFF, block)
+    if m:
+        return int(m.group(1), 16)
+    return CLK_ENABLE
+
+
 def parse_kernel_driver(path):
-    """Return (branches, generators) as {offset: name} taken from a `gcc-*.c`."""
+    """Return (branches, generators, enables) as {offset: ...} from a `gcc-*.c`.
+
+    `enables` maps a shared enable register's offset to the branches it turns
+    on: [(halt offset, mask, name), ...]. A branch listed there is a voted one:
+    the kernel writes `clkr.enable_reg` with `clkr.enable_mask` and then reads
+    `halt_reg` bit 31 for CLK_OFF, so bit 0 of the halt register is not its
+    enable bit.
+    """
     text = Path(path).read_text()
-    branches, generators = {}, {}
+    branches, generators, enables = {}, {}, {}
     for name, body in _BRANCH.findall(text):
         off = _offset(body, "halt_reg")
         if off is None:
             off = _offset(body, "enable_reg")
-        if off is not None:
-            branches[off] = name
+        if off is None:
+            continue
+        branches[off] = name
+        en = _offset(body, "enable_reg")
+        if en is not None and en != off:
+            enables.setdefault(en, []).append((off, _enable_mask(body), name))
     for name, body in _RCG.findall(text):
         off = _offset(body, "cmd_rcgr")
         if off is not None:
             generators[off] = name
-    return branches, generators
+    return branches, generators, enables
 
 
 class ClockController(Model):
@@ -73,6 +113,8 @@ class ClockController(Model):
         self.name = name
         self.branches = {}  # CBCR address -> name
         self.rcgs = {}  # CMD_RCGR address -> name
+        self.enable_of = {}  # CBCR address -> (shared enable address, mask)
+        self.enable_map = {}  # shared enable address -> [(CBCR address, mask)]
         self.hits = {}  # address -> write count
         self._pending = set()
         self._trace = []  # (kind, address, name, value) per modelled write
@@ -80,9 +122,15 @@ class ClockController(Model):
     # --- layout ------------------------------------------------------------
     def load_kernel_driver(self, path):
         """Add every branch and generator the board driver declares."""
-        branches, generators = parse_kernel_driver(path)
+        branches, generators, enables = parse_kernel_driver(path)
         self.branches.update({self.base + o: n for o, n in branches.items()})
         self.rcgs.update({self.base + o: n for o, n in generators.items()})
+        for off, entries in enables.items():
+            en = self.base + off
+            for halt_off, mask, _name in entries:
+                halt = self.base + halt_off
+                self.enable_of[halt] = (en, mask)
+                self.enable_map.setdefault(en, []).append((halt, mask))
         return len(branches), len(generators)
 
     def add_branch(self, address, name):
@@ -100,27 +148,51 @@ class ClockController(Model):
             for reg, off in RCG_REGS.items():
                 if address == cmd + off:
                     return f"{name}.{reg}" if reg != "cmd" else name
+        if address in self.enable_map:
+            names = [self.branches.get(h, "?") for h, _ in self.enable_map[address]]
+            if len(names) <= 3:
+                return ", ".join(names) + " enable"
+            return f"{names[0]} +{len(names) - 1} more enable"
         return None
 
     # --- simulation --------------------------------------------------------
     def settle(self, uc, address):
         """Make the stored word reflect the hardware rules."""
-        cur = struct.unpack("<I", bytes(uc.mem_read(address, 4)))[0]
+        cur = _read32(uc, address)
         if address in self.branches:
-            new = (cur & ~CLK_OFF) | (0 if cur & CLK_ENABLE else CLK_OFF)
+            src = self.enable_of.get(address)
+            if src is None:
+                on = bool(cur & CLK_ENABLE)
+            else:
+                # Voted branch: the enable bit lives in a shared register, so
+                # this halt register's own bit 0 never gets written.
+                en, mask = src
+                on = bool(_read32(uc, en) & mask)
+            new = (cur & ~CLK_OFF) | (0 if on else CLK_OFF)
         elif address in self.rcgs:
             new = cur & ~CMD_UPDATE  # the update has been applied
             new = (new & ~CMD_ROOT_OFF) | (0 if new & CMD_ROOT_EN else CMD_ROOT_OFF)
         else:
             return
         if new != cur:
-            uc.mem_write(address, struct.pack("<I", new))
+            try:
+                uc.mem_write(address, struct.pack("<I", new))
+            except UcError:
+                pass  # status page not mapped yet; a later read repairs it
 
     def _on_write(self, uc, access, address, size, value, _user):
         if address in self.branches or address in self.rcgs:
             self.hits[address] = self.hits.get(address, 0) + 1
             self._trace.append((address, value))
             self._pending.add(address)
+        elif address in self.enable_map:
+            # A shared enable register: settle every status register it feeds.
+            # This hook runs before the store lands, so defer to the next
+            # instruction boundary -- by then a read back sees `value`.
+            self.hits[address] = self.hits.get(address, 0) + 1
+            self._trace.append((address, value))
+            for halt, _mask in self.enable_map[address]:
+                self._pending.add(halt)
 
     def _on_read(self, uc, access, address, size, value, _user):
         # Repair lazily too, in case a word was seeded or poked from the host.
