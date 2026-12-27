@@ -2540,8 +2540,8 @@ returning misleading success.
 - [x] **Lead from the fuse trace — downgraded:** the 256-bit fuse secret's destination is
       pinned at `0x08002c38`–`0x08002c58` (on-chip boot SRAM, reused by later stages), so it is
       unlikely to survive to a Firehose/EDL peek; disclosure via peek is improbable (not proven
-      on-device). See [[What the PBL actually reads from the fuses (consumption trace,
-      2026-12-27)]]. Only remaining angle: what the PBL feeds the secret into (crypto boot key?).
+      on-device). Only remaining angle: what the PBL feeds the secret into (crypto boot key?).
+      See [[What the PBL actually reads from the fuses (consumption trace, 2026-12-27)]].
 - [x] Resolve the two 64→32 truncation sites at `0x865025d0` / `0x865025e8` — **done**: `0x2f`
       is a cache-size getter (`CCSIDR_EL1`; caller arg is an L1/L2 selector), `0x30` returns the
       constant `0x3000`; the `ubfx` only zero-extends a small value into the return slot. Benign,
