@@ -2150,6 +2150,43 @@ inside it), so these reads return real data. Many of SBL1's device polls are bou
 > engine, already modelled) and reaching the handoff; TZ itself executes only in the
 > separate `tz_lift` AArch64 track, which a bridge would start from the handoff state.
 
+### Corrected: the SBL1 zero-size loop is an uninitialised device-geometry field (2026-12-27)
+
+> [!warning]
+> **The zero-size transfer loop is not rooted in the `0xe1000` mailbox.** The caution block
+> above (and the earlier "zero-size transfer loop from an unmodeled mailbox reply" commit)
+> supposed the stalled chunk size traced back to the `0xe1000` co-processor reply stubbed to
+> `0`. Tracing the loop to ground with live register captures shows a different, exact root:
+> a device-geometry field in the block-device handle that the boot never initialises.
+
+The chain, each step confirmed against the instructions and the live register values at the
+loop (handle at `0x078af000`, remaining bytes `r4 = 0x5d84`):
+
+1. Inner loop `0x08041f3e` (function `0x08041ecc`): `r6 = min(r5, r8) * sb`, transfer `r6`
+   bytes, `r4 -= r6`. Live: `r5 = 0x85` (sectors left), **`r8 = 0`**, `sb = 0x5a`. So
+   `r6 = min(0x85,0) * sb = 0`, `r4` never decreases → infinite loop.
+2. `r8 = 0x08016eba(handle) = handle[0x44] & ~3`. Live `handle[0x44] = 0`.
+3. `handle[0x44]` is written exactly once (by the setter `0x08017002`, `handle[0x44] = r1 & ~3`)
+   with `r1 = 0`, from the caller `0x08046108`.
+4. That caller computes the value in soft-float: `r1 = int( ldexp( (double)r6, -1 ) )` via
+   `0x0804e77a` (uint→double), `0x0804ea04` (`ldexp`/`scalbn`: exponent += `r2`, here `-1`),
+   `0x0804e720` (double→int, truncating). And `r6 = 0x08016e96(handle) = 1 << (handle[0xdc] & 0xf)`.
+5. Live **`handle[0xdc] = 0`** → `r6 = 1<<0 = 1` → `(double)1 = 1.0` → `ldexp(1.0, -1) = 0.5`
+   (high word `0x3FE00000`, captured) → `int(0.5) = 0`. So `handle[0x44] = 0`, hence `r8 = 0`.
+
+So the device's **max-transfer-size exponent `handle[0xdc]` is 0**, which halves to `int(0.5)=0`
+blocks per transfer. The harness never writes `handle[0xdc]` (no individual `str [..,#0xdc]`
+exists in the image; it is populated by block-device *detection* via a bulk device-info copy),
+so it stays `0` from zero-fill — the detection path that fills it is not taken in this boot.
+
+> [!caution]
+> **A faithful fix needs the block-device detection modelled one layer down, not a guessed
+> value.** Injecting a plausible non-zero `handle[0xdc]` (e.g. `0xd` → 4096 blocks) would
+> unstick the loop but is exactly the kind of value-guess the project forbids. The real work
+> is to reverse the device-detection that sets `handle[0xdc]` and find which device state the
+> harness leaves unmodelled on that path. That remains open; the loop's root cause, however,
+> is now exact rather than supposed.
+
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
 > [!success]
