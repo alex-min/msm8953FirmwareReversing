@@ -2619,8 +2619,18 @@ returning misleading success.
       args from the `x19` block. The shared pointer gate `0x8658850c` is sound (region membership
       + `ptr+size` overflow check), so the classic unvalidated-pointer bug is mitigated at the
       common path. Residual audit targets: handlers that skip the gate, validate one field but
-      deref another, size-mismatch, or TOCTOU. Drivable in the lift via `--into-qsee` plus a
-      crafted S-EL0 context, the EL3 `--audit-dispatch` technique one EL down.
+      deref another, size-mismatch, or TOCTOU.
+      - [x] **Static taint pass + real-work callees — done.** No handler dereferences a TA value
+        without gating; the ~25 gate-less handlers take scalars or validate 64-bit args in the
+        callee (handle lookup `0x865863fc` / window bound `0x8657f974`). Two real-work callees
+        re-checked (`0x865a3bc8` operates on the looked-up object; `0x865b76a0` is a `ret` stub).
+      - [x] **Dynamic sweep — done (`tz_lift.py --audit-syscalls`).** Warms into the QSEE park,
+        then enters the dispatcher per real selector (negative selectors) with a sentinel arg
+        block. All **72** handlers read only scalar arg words; **none** follows a caller word as a
+        pointer. See [[Dynamic cross-check: the `--audit-syscalls` sweep]]. Floor only: the parked
+        gate rejects the sentinel before the copy bodies.
+      - [ ] **Still open:** the static continuation walk for size-mismatch/TOCTOU behind the gate,
+        and a live current-task object so `--audit-syscalls` exercises the post-gate copy paths.
 - [~] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. **Dynamic whole-table pass done** (`tz_lift.py
       --audit-dispatch`, see

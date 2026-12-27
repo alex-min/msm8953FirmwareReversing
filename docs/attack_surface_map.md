@@ -322,11 +322,29 @@ handler was found to deref a raw TA pointer.
 > sampled, both safe). Nothing here is a vulnerability until a specific handler is shown to
 > mishandle a caller argument.
 
-> [!note]
-> The harness can reach this body: `tz_lift.py --into-qsee` already runs QSEE cold-init past the
-> `eret` to a park. Driving a syscall would mean entering `0x86542200`/`0x86584d88` with a chosen
-> `x0`/`x1` and an S-EL0 context block — the same technique used for the EL3 `--audit-dispatch`
-> sweep, one EL down.
+### Dynamic cross-check: the `--audit-syscalls` sweep
+
+`tz_lift.py --audit-syscalls` now drives the surface the way `--audit-dispatch` drives EL3, one
+EL down. It warms one machine through EL3 cold-init and the `eret` to the QSEE S-EL1 park
+(`0x86577844`), then enters the dispatcher `0x86582c70` once per real selector with `w0` set to
+that selector (the selectors are **negative**: the dispatcher indexes `table[w0 + bias]`, so
+TABLE2 entry *i* is `w0 = i − 0x79` and TABLE1 entry *i* is `w0 = i − 0xfc`) and `x1`/`x19`
+pointing at a sentinel-filled argument block. Hooks record which arg words each handler reads and
+whether it ever follows a sentinel value (a caller-controlled word) as a pointer.
+
+Result across all **72** real selectors: handlers read their scalar arg words (e.g. sel `−115`
+reads six words at `+0x0..+0x28`), and **not one dereferences a caller-supplied value as a
+pointer** — the dynamic confirmation of the static taint pass. The five/six selectors that read
+no arg are the log-and-return / tiny stubs (`−50 → 0x8658466c`, `−1/−2/−3`, `−246/−244`).
+
+> [!caution]
+> This is a **floor**, not a clearance. In the parked state the gate's current-task window
+> (`[0x86615000 + 0x6e0]`) is unset, so gated handlers reject the sentinel pointer at
+> `0x8658850c` and bail before any copy path — which is also why a sentinel pointer could never
+> pass the gate here. So the sweep proves the key property (no handler dereferences a TA word
+> *before* the gate) but cannot exercise the post-gate copy bodies; the size-mismatch / TOCTOU
+> residuals above still need the static continuation walk. Establishing a live current-task
+> object so gated bodies run is the next harness step.
 
 ## Structural notes
 

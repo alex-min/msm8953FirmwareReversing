@@ -49,6 +49,12 @@ APCS_PAGES = (0x0b010000, 0x0b110000, 0x0b1c0000)  # cluster + APCC blocks
 
 HANDOFF_ERET = 0x865002d8   # the EL3 cold-init eret to the S-EL1 body (QSEE)
 
+# QSEE S-EL1 syscall front (docs/attack_surface_map.md "QSEE S-EL1 syscall dispatch").
+QSEE_SYSCALL_DISP = 0x86582c70   # selector in w0, arg block in x1 (-> x19)
+QSEE_TABLE1 = (0x865e9e80, 0xfc, 11)   # (base, selector bias, entries)
+QSEE_TABLE2 = (0x865e9ab8, 0x79, 121)
+QSEE_PARK = 0x86577844           # the b . QSEE cold-init settles at
+
 
 def log(*a):
     print("[tz-lift]", *a, file=sys.stderr)
@@ -74,6 +80,8 @@ class TzLift:
         self.apcs_log = []         # (pc, cmd) command writes the APCS model answered
         self.handoff = None        # EL3->S-EL1 eret handoff, captured when reached
         self.mapped = set()
+        self._syscall_hooks = False    # probe_syscall installs its hooks once
+        self._syscall_sink = None
         self._load_segments()
         self._install_hooks()
         if self.apcs:
@@ -342,6 +350,69 @@ class TzLift:
             stop = str(e).split(" (")[0]
         return {"reads": reads, "writes": writes, "nested": nested, "stop": stop}
 
+    def warm_qsee(self, max_insns=2_000_000):
+        """Run EL3 cold-init through the eret into QSEE and on to its S-EL1 park,
+        so the syscall handlers see the QSEE globals/context cold-init set up.
+        Requires the machine to have been built with into_qsee=True (the eret
+        continuation and _on_pstate hooks are installed at construction)."""
+        assert self.into_qsee, "build TzLift(into_qsee=True) before warm_qsee()"
+        return self.run(max_insns=max_insns)
+
+    def probe_syscall(self, selector, disp=QSEE_SYSCALL_DISP, max_insns=80000):
+        """Enter the QSEE syscall dispatcher with w0=selector and x1 pointing at a
+        sentinel-filled argument block, on an already-warmed machine. Report which
+        arg-block offsets the handler reads/writes and every nested dereference of a
+        caller-supplied (sentinel) value, tagged R/W. A nested dereference means the
+        handler followed an attacker-controlled arg word as a pointer; the question
+        is then whether it did so before or behind the shared gate 0x8658850c.
+
+        Floor, not proof: handlers reached in the parked state take whichever branch
+        the current QSEE globals select, so this maps what is reachable, not the whole
+        structure. Re-seeds the buffer and registers each call so a sweep can reuse
+        one warmed machine."""
+        from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+        BUF, STK = 0x44000000, 0x50000000
+        for base, size in ((BUF, 0x1000), (STK, 0x10000)):
+            if (base & ~0xFFF) not in self.mapped:
+                self._map(base, size)
+        for off in range(0, 0x200, 8):
+            self.uc.mem_write(BUF + off, struct.pack("<Q", self._sentinel(off)))
+        reads, writes, nested = [], [], []
+        self._syscall_sink = (reads, writes, nested)   # hooks append here
+
+        if not self._syscall_hooks:
+            def on_buf(uc, access, addr, size, value, user):
+                rd, wr, _ = self._syscall_sink
+                if BUF <= addr < BUF + 0x1000:
+                    (wr if access == 20 else rd).append((addr - BUF, size, value))
+                return True
+
+            def on_nested(uc, access, addr, size, value, user):
+                src = (addr >> 8) & 0xFFF
+                pc = uc.reg_read(A.UC_ARM64_REG_PC)
+                self._syscall_sink[2].append(
+                    ("W" if access == 20 else "R", src, addr, size, pc, value))
+                return True
+
+            self.uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, on_buf, None,
+                             BUF, BUF + 0x1000)
+            lo, hi = self.SENTINEL_BASE, self.SENTINEL_BASE + self.SENTINEL_SPAN
+            for p in range(lo, hi, PAGE):
+                if p not in self.mapped:
+                    self.uc.mem_map(p, PAGE); self.mapped.add(p)
+            self.uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, on_nested, None, lo, hi)
+            self._syscall_hooks = True
+        self.uc.reg_write(A.UC_ARM64_REG_X0, selector & 0xFFFFFFFF)
+        self.uc.reg_write(A.UC_ARM64_REG_X1, BUF)
+        self.uc.reg_write(A.UC_ARM64_REG_X19, BUF)
+        self.uc.reg_write(A.UC_ARM64_REG_SP, STK + 0x8000)
+        try:
+            self.uc.emu_start(disp, 0, count=max_insns)
+            stop = "count"
+        except UcError as e:
+            stop = str(e).split(" (")[0]
+        return {"reads": reads, "writes": writes, "nested": nested, "stop": stop}
+
     def report(self, stop):
         print("== tz.mbn userspace lift ==")
         print(f"entry {ENTRY:#x}  stop: {stop}")
@@ -415,6 +486,59 @@ def audit_dispatch(path, lo=0x00, hi=0x38, max_insns=60000, warm=False):
     return interesting
 
 
+def audit_syscalls(path, max_insns=80000, warm_insns=2_000_000):
+    """Warm one machine into the QSEE S-EL1 park, then enter the QSEE syscall
+    dispatcher for every real selector with a sentinel-filled arg block. Report, per
+    selector, how many arg words the handler dereferenced as pointers (nested R/W) --
+    the signal for a handler that follows a caller value as an address. The shared
+    gate 0x8658850c rejects when the current-task window is unset, so in the parked
+    state most handlers bail at the gate; a selector that dereferences a sentinel
+    anyway did so *before* the gate and is the one to read by hand."""
+    print(f"== QSEE S-EL1 syscall sweep ({path}) ==")
+    lift = TzLift(path, into_qsee=True)
+    stop = lift.warm_qsee(max_insns=warm_insns)
+    pc = lift.uc.reg_read(A.UC_ARM64_REG_PC)
+    print(f"   warmed into QSEE: stop={stop!r} pc={pc:#x}"
+          f"{' (park)' if pc == QSEE_PARK else ''}\n")
+    # Enumerate real selectors from both jump tables (skip the default/error target,
+    # taken as the value that recurs most across a table).
+    selectors = []
+    for base, bias, n in (QSEE_TABLE2, QSEE_TABLE1):
+        ents = [struct.unpack("<Q", lift.uc.mem_read(base + i * 8, 8))[0] for i in range(n)]
+        default = max(set(ents), key=ents.count)
+        for i, tgt in enumerate(ents):
+            # dispatcher indexes table[w0 + bias]; the selector is thus i - bias
+            # (negative), passed in w0 as a 32-bit value.
+            if tgt != default:
+                selectors.append(((i - bias) & 0xFFFFFFFF, tgt))
+    print(f"   {len(selectors)} real selectors across both tables\n")
+    print(f"{'sel':>8} {'handler':>12}  {'arg reads':<26} {'nested R/W':<10} flag")
+    flagged = []
+    for sel, tgt in selectors:
+        signed = sel - 0x100000000 if sel >= 0x80000000 else sel
+        r = lift.probe_syscall(sel, max_insns=max_insns)
+        roff = sorted({o for o, _, _ in r["reads"]})
+        nr = sum(1 for n in r["nested"] if n[0] == "R")
+        nw = sum(1 for n in r["nested"] if n[0] == "W")
+        flag = ""
+        if nw:
+            flag = "WRITE-THROUGH-ARG-PTR"
+        elif nr:
+            flag = "reads-arg-as-ptr"
+        if flag:
+            flagged.append((signed, tgt, nr, nw, sorted({n[1] for n in r["nested"]})))
+        rs = ",".join(hex(o) for o in roff[:8]) or "-"
+        print(f"{signed:>8} {tgt:>#12x}  {rs:<26} {nr}/{nw:<8} {flag}")
+    print("\n-- selectors that dereferenced a caller arg as a pointer --")
+    if not flagged:
+        print("  None. Every reached handler either validated via the gate / a handle"
+              "\n  lookup first, or only read scalar arg words (floor: parked-state paths).")
+    for sel, tgt, nr, nw, srcs in flagged:
+        where = ",".join(f"+{s:#x}" for s in srcs)
+        print(f"  sel {sel:#x} -> {tgt:#x}: nested R={nr} W={nw} via arg words {where}")
+    return flagged
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image", nargs="?", default="dumps/tz.mbn")
@@ -436,11 +560,19 @@ def main():
     ap.add_argument("--audit-dispatch-warm", action="store_true",
                     help="like --audit-dispatch, but run EL3 cold-init to the S-EL1 handoff "
                          "before each handler so state-dependent (gated) paths are exercised")
+    ap.add_argument("--audit-syscalls", action="store_true",
+                    help="warm into the QSEE S-EL1 park, then sweep every real QSEE syscall "
+                         "selector with a sentinel arg block and flag handlers that "
+                         "dereference a caller arg as a pointer")
     args = ap.parse_args()
     if args.audit_dispatch or args.audit_dispatch_warm:
         audit_dispatch(args.image,
                        max_insns=args.max_insns if args.max_insns != 200000 else 60000,
                        warm=args.audit_dispatch_warm)
+        return 0
+    if args.audit_syscalls:
+        audit_syscalls(args.image,
+                       max_insns=args.max_insns if args.max_insns != 200000 else 80000)
         return 0
     lift = TzLift(args.image, trace=args.trace, mmio_fill=args.mmio_fill,
                   apcs=not args.no_apcs, into_qsee=args.into_qsee)

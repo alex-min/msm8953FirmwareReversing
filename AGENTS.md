@@ -31,9 +31,15 @@ All research notes live in `docs/`.
   all 49 EL3 dispatch-table handlers with `x20` pointing at a sentinel-filled caller buffer
   and maps each handler's caller-pointer footprint, tagging nested dereferences read vs write
   (FINDINGS "x20 audit: dynamic whole-table cross-check"); `--audit-dispatch-warm` first runs
-  EL3 cold-init to the handoff so gated, state-dependent handler paths are exercised. Results in the EL3 strategy
-  note, "Userspace lift results", and FINDINGS "PBL emulation harness: first runs" / the
-  Next-steps success block.
+  EL3 cold-init to the handoff so gated, state-dependent handler paths are exercised.
+  `--audit-syscalls` is the same idea one EL down: it warms into the QSEE S-EL1 park, then enters
+  the QSEE syscall dispatcher `0x86582c70` once per real selector (selectors are **negative** —
+  `table[w0+bias]`, TABLE2 `w0=i-0x79`, TABLE1 `w0=i-0xfc`) with `x1`/`x19` at a sentinel arg
+  block, flagging any handler that follows a caller word as a pointer (all 72 read only scalars;
+  none deref a caller pointer — a floor, since the parked gate rejects before the copy bodies).
+  Results in the EL3 strategy note, "Userspace lift results", the attack-surface map "Dynamic
+  cross-check: the `--audit-syscalls` sweep", and FINDINGS "PBL emulation harness: first runs" /
+  the Next-steps success block.
 
 Where notes disagree, `docs/FINDINGS.md` wins — it carries the later corrections.
 
