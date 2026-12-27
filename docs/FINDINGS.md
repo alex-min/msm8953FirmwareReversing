@@ -466,6 +466,18 @@ No unsigned image is ever presented to the unmodified PBL, and no physical fuse 
 > That strengthens rather than weakens the EL2 conclusion — more of the EL3 code paths are
 > writing a `SCR_EL3` with `HCE` clear.
 
+> [!success]
+> **Independently re-confirmed with capstone against the verified stock image**
+> (`dumps/tz.mbn`, SHA-256 byte-identical) via `harness/mbn.py` — no Ghidra in the loop,
+> which matters because the decompiler has misled before. All four load-bearing
+> instructions decode exactly as recorded: `0x86504438 stp x20,x21,[sp,#0xa0]`,
+> `0x8650138c ldp x20,x21,[sp,#0xa0]` (then `add sp,sp,#0x108; eret` at `0x865013a4`),
+> `0x865012d4 mrs x4,esr_el3; ubfx x4,x4,#0x1a,#6`, and the dispatcher
+> `0x86501c94 ldr x8,[x20]; and w9,w8,#0x3f00ffff`. One detail to add: the entry stub
+> opens with `stp x29,x30,[sp,#-0x10]!; bl 0x86508320; ldp x29,x30,[sp],#0x10` *before*
+> the `sub sp,sp,#0x108` and the register spill — a short leading call, not previously
+> noted, that runs ahead of the frame save.
+
 > [!note]
 > One method caveat worth recording: the exception entry stub at `0x86504400` has **no function
 > boundary** in Ghidra, so operand searches and `/disassemble_function` both miss it entirely.
