@@ -55,8 +55,9 @@ Referenced artifacts, with the binary each address belongs to:
   first runs diverge at `0x117388` — see [[PBL emulation harness: first runs]].
 - **[[EL3 emulation strategy for MSM8953]]** — `el3_emulation_strategy.md` — whether/how
   to emulate the EL3 firmware. Settles empirically that Unicorn 2.x does **not** execute
-  AArch64 EL3 (`harness/el3_probe.py`); ranks the strategies; gives the SBL1→TZ handoff
-  recipe and the cold-start device-dependency order.
+  AArch64 EL3 (`harness/el3_probe.py`); ranks the strategies and records the maintainer's
+  choice of QEMU **system** (runnable spec included); carries the derived SBL1→TZ handoff
+  contract and the cold-start device-dependency order.
 
 ## Target and boot chain
 

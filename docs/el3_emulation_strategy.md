@@ -124,6 +124,89 @@ Ranked best-first by result-per-day, with what each uniquely establishes:
 > EL1 with the monitor emulated around it. QEMU is the escalation path for the
 > handful of questions that need a real EL3 core.
 
+> [!important]
+> **Maintainer decision (2026-12-27): use QEMU *system*, not user/Unicorn-lift.**
+> The dynamic path is `qemu-system-aarch64`, which models EL3 faithfully, rather
+> than the Unicorn EL1-lift (effectively "user-mode" single-image emulation). This
+> accepts option (b)'s device-model cost in exchange for real EL3/`eret`/MMU/secure
+> semantics — the things [[Unicorn 2.x does not execute AArch64 EL3]] rules out. The
+> spec is [[Running tz.mbn under QEMU system]] below; the Unicorn EL1-lift is parked
+> (its SMC-service cycle is still proven in `harness/el3_probe.py` if ever needed).
+
+## Running tz.mbn under QEMU system
+
+> [!summary]
+> How to boot `tz.mbn` at EL3 under `qemu-system-aarch64`, grounded in the recovered
+> entry setup. **Not yet executed here:** `qemu-system-aarch64` is not installed in
+> this environment and the network is down (only a user-mode `qemu-arm` apk is
+> cached), so this is the runnable spec to execute once it is installed.
+
+### Why system, not user or Unicorn
+
+`qemu-arm` (user mode, the only QEMU cached locally) runs Linux user binaries — no
+EL3, no bare metal. Unicorn runs at EL1 and faults on every EL3 facility
+(measured, top of this note). Only `qemu-system-aarch64`'s full-system CPU model
+implements `SCR_EL3`, `VBAR_EL3` vectoring, `eret` across ELs, secure/non-secure
+state, and real page-table walks — all of which TZ's own entry exercises
+immediately (it enables the MMU at `0x865000b4` and `br`s to a virtual address).
+
+### Machine and CPU
+
+- **CPU:** `cortex-a53` (MSM8953 is 8×A53; the kernel DT uses PSCI-1.0/SMC). `max`
+  also works and widens feature coverage.
+- **Machine:** `virt,secure=on,virtualization=off,gic-version=2`. `secure=on`
+  starts the boot CPU in **EL3** (how QEMU runs ATF BL1/BL31); `gic-version=2`
+  matches the MSM8953 GICv2 (`@b000000`/`@b002000`).
+- **RAM:** `-m 4G`. The `virt` machine's RAM base is `0x40000000`, so with 4 GiB it
+  spans `0x40000000`–`0x140000000`, which **covers TZ's load span**
+  `0x86500000`–`0x866ff000` (the 2 MiB `tz` region). No custom machine needed just
+  to place the image — only to model MSM8953 peripherals (below).
+
+### Loading the image and setting the EL3 entry
+
+`tz.mbn` is an ELF; load it by program headers and set the reset PC with a loader
+device (do **not** use `-kernel`, which is for Linux, or `-bios`, which forces load
+at `0x0`):
+
+```
+qemu-system-aarch64 \
+  -machine virt,secure=on,virtualization=off,gic-version=2 \
+  -cpu cortex-a53 -m 4G -nographic \
+  -device loader,file=dumps/tz.mbn,cpu-num=0 \
+  -d int,mmu,unimp,guest_errors -D qemu-tz.log \
+  -S -s
+```
+
+`-device loader,file=...,cpu-num=0` places each PT_LOAD at its VA (so the baked-in
+EL3 page tables land at `0x86516000`) and sets CPU0's reset PC to `e_entry`
+(`0x86500000`). `-S -s` halts at reset with a gdbstub on `:1234`; attach
+`gdb-multiarch`, `set architecture aarch64`, `target remote :1234`, and single-step
+the entry sequence already mapped above.
+
+### Expected first divergence (a prediction to check)
+
+The very first check (`0x86501538`) reads **GCC `0x1815008`** and **TCSR
+`0x1940000`** — neither is modelled by `virt`, so QEMU logs them under `unimp` /
+`guest_errors` and returns 0. Per the dependency table, that is a **silent
+divergence** at the first branch: TZ takes the "status bit clear" path and may
+`blr x30` into an SBL1 LR that does not exist in this setup. So the first real work
+item after boot-at-EL3 is a **thin MSM8953 MMIO model** — the same models the PBL
+harness already has for the clock controller (`harness/pbl/clocks.py`), re-used
+here. The MMU bring-up itself (`TTBR0_EL3=0x86516000`, `SCTLR_EL3=0x81005`) needs
+no model: the page tables are in-image and QEMU walks them.
+
+### Getting the models in: two options
+
+1. **MMIO trap-and-model in QEMU.** Add a small sysbus device over the MSM8953
+   peripheral windows (GCC `0x1800000`, TCSR `0x1937000`, timer `0x0b120000`,
+   APCS `0x0b011000`, QFPROM, crypto `0x0073a000`) that replays the same register
+   semantics as the PBL models. This is the device-model cost option (b) carries.
+2. **Hook via the gdbstub / `-d` trace first.** Before writing models, just run and
+   watch where it faults; the `unimp`/`guest_errors` log enumerates the exact MMIO
+   offsets TZ touches, in order — which **empirically produces the real
+   dependency order** that the table below only predicts, with no model-building up
+   front. Do this first; model only what it actually hits.
+
 ## The SBL1 → TZ handoff contract
 
 > [!summary]
