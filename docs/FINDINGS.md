@@ -2313,6 +2313,38 @@ write. **Still no exploit.**
 > over-read. This is the [[`tz_copy_caller_struct` puts 72 bytes of EL1 data into TZ context]]
 > shape at a larger fixed size. Still a read, still bounded — no new primitive.
 
+## Harness scope and what "complete" means (2026-12-27)
+
+A note for future sessions, so effort goes where it can pay off. The emulation harness is
+**infrastructure** for the TZ attack-surface research, not the deliverable; the deliverable is
+a vulnerability or a documented negative result, and there is still **no exploit**.
+
+What the harness does now:
+
+- **PBL → SBL1, both boot paths.** The BootROM authenticates SBL1 (modelled crypto engine)
+  and jumps to `0x08008010` from the reset-config seeds *and* from the real device fuses
+  (`--qfprom`), guarded by `harness/pbl_smoke.py`.
+- **SBL1 early boot** runs through clocks/UART/SDCC into eMMC image reading, then stalls in
+  the chunked-transfer loop. Root cause is now exact: the uninitialised device-geometry field
+  `handle[0xdc]` (see the correction above), i.e. block-device *detection* the harness does not
+  model — the one open harness gap that is actually workable.
+- **`tz_lift`** runs the AArch64 EL3 body to the S-EL1 eret, continues into QSEE cold-init
+  (`--into-qsee`), and drives every dispatch-table handler for the dynamic x20 audit
+  (`--audit-dispatch`).
+
+> [!danger]
+> **Out of scope — do not attempt: a single end-to-end BootROM→SBL1→TZ emulation.** TZ runs
+> at AArch64 EL3 and Unicorn 2.x cannot execute AArch64 EL3 (settled empirically in [[EL3
+> emulation strategy for MSM8953]]). No model or stub changes this; it is a property of the
+> engine. The ARM32 PBL/SBL1 harness and the AArch64 `tz_lift` are therefore permanently two
+> tracks — the most the ARM32 side can show is SBL1 *authenticating* `tz.mbn` and reaching the
+> handoff. Closing this would mean replacing Unicorn with full-system QEMU AArch64, a different
+> tool, not an extension of this one. "Harness complete" is bounded above by this wall.
+
+The two harness tasks that *are* workable and still open: (1) model the SBL1 block-device
+detection that fills `handle[0xdc]` so SBL1 boots through; (2) drive SMCs into QSEE *after*
+cold-init (the current `--audit-dispatch` enters handlers cold — see its caveat).
+
 ## Live test candidates
 
 > [!info]
