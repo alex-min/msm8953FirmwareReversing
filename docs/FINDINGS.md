@@ -2140,8 +2140,13 @@ returning misleading success.
 > images into `dumps/`; derived the SBL1→TZ handoff contract and full EL3 MMU/stack
 > bring-up; and **confirmed the central `x20` finding in execution** (Live Test #1). Chosen
 > dynamic path: QEMU **system** (spec written, not yet installable offline); the Unicorn
-> lift is the offline stand-in and already traces cold init to its first hard-stop (an APCC
-> handshake poll at `0x0b1c0858`).
+> lift is the offline stand-in. It now runs TZ's **entire EL3 cold init** to the `eret`
+> handoff: the APCC poll at `0x0b1c0858` is a command/ack FSM, modelled as a latch
+> (`tz_lift.py` `_on_apcs_cmd`); with `CurrentEL` faked to EL3 and SYS maintenance
+> no-op'd, TZ completes MMU bring-up (`SCTLR_EL3=0x81005`) and `eret`s to the **S-EL1
+> body (QSEE) at `0x86540000`** (`SPSR_EL3=0x1c5`, EL1h). The `0x86500000` segment is the
+> EL3 monitor; `0x86540000` is secure-EL1. See [[EL3 emulation strategy for MSM8953]],
+> "Full EL3 cold init to the S-EL1 handoff". Next frontier: the S-EL1 QSEE entry.
 
 - [ ] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. Prioritise `0x86502420` (uses `[x20+0xf8]`, `[x20+0x100]`,

@@ -36,25 +36,47 @@ from harness.mbn import Image
 ENTRY = 0x86500000
 PAGE = 0x1000
 
+# APCS cold-init handshake (decoded from tz.mbn 0x865017ec, the function that
+# stalled the lift). It is a command/acknowledge FSM: TZ writes a command code to
+# the command register, then polls the ack bit = log2(cmd) in two status words;
+# a new command drops the previous ack (one poll waits for a bit to *clear*). The
+# faithful model is therefore a latch: on a write to the command register, set both
+# status words to the written value. See docs/el3_emulation_strategy.md.
+APCS_CMD = 0x0b1c0850      # [x8-8]  command register (TZ writes 1/2/4/8)
+APCS_STATUS = 0x0b1c0858   # [x8]    primary ack status
+APCS_STATUS2 = 0x0b1c08b0  # [x8+0x58] secondary ack status
+APCS_PAGES = (0x0b010000, 0x0b110000, 0x0b1c0000)  # cluster + APCC blocks
+
+HANDOFF_ERET = 0x865002d8   # the EL3 cold-init eret to the S-EL1 body (QSEE)
+
 
 def log(*a):
     print("[tz-lift]", *a, file=sys.stderr)
 
 
 class TzLift:
-    def __init__(self, path, trace=False, mmio_fill=None):
+    def __init__(self, path, trace=False, mmio_fill=None, apcs=True):
         self.img = Image(path)
         if not self.img.is64:
             raise ValueError("tz.mbn should be AArch64")
         self.trace = trace
         self.mmio_fill = mmio_fill   # byte value to back new MMIO reads with (e.g. 0xff)
+        self.apcs = apcs             # model the APCS cold-init handshake
         self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         self.uc.ctl_set_cpu_model(A.UC_CPU_ARM64_MAX)
         self.sysregs = {}          # (op0,op1,crn,crm,op2) -> value (shadow EL3/EL2 regs)
+        # The lift runs guest code at EL1 but *is* the EL3 firmware: CurrentEL must
+        # read as EL3 (3<<2) so TZ's own "am I at EL3?" checks (e.g. 0x86508234,
+        # gating the EL3 page-table setup) take the right path.
+        self.sysregs[(3, 0, 4, 2, 2)] = 3 << 2   # CurrentEL = EL3
         self.mmio = []             # ordered (pc, addr, size, kind) of modelled MMIO
+        self.apcs_log = []         # (pc, cmd) command writes the APCS model answered
+        self.handoff = None        # EL3->S-EL1 eret handoff, captured when reached
         self.mapped = set()
         self._load_segments()
         self._install_hooks()
+        if self.apcs:
+            self._install_apcs()
 
     # -- memory ----------------------------------------------------------------
     def _map(self, base, size):
@@ -86,8 +108,24 @@ class TzLift:
         uc.reg_write(A.UC_ARM64_REG_PC, uc.reg_read(A.UC_ARM64_REG_PC) + 4)
         return 1
 
+    # elr_el3 is written by TZ for its eret handoff, but the guest runs at EL1, so
+    # the eret actually consumes ELR_EL1: mirror it there too, so the handoff lands
+    # on the real target instead of 0.
+    _MIRROR = {(3, 6, 4, 0, 1): A.UC_ARM64_REG_ELR_EL1}
+
     def _on_msr(self, uc, reg, cp, user):
-        self.sysregs[self._key(cp)] = uc.reg_read(reg)
+        key = self._key(cp)
+        val = uc.reg_read(reg)
+        self.sysregs[key] = val
+        if key in self._MIRROR:
+            uc.reg_write(self._MIRROR[key], val)
+        uc.reg_write(A.UC_ARM64_REG_PC, uc.reg_read(A.UC_ARM64_REG_PC) + 4)
+        return 1
+
+    def _on_sys(self, uc, reg, cp, user):
+        # SYS-class maintenance (tlbi/ic/dc/at). The lift keeps the MMU off and
+        # holds no real TLB/caches, so these EL3 ops (which would fault at EL1)
+        # are no-ops: just step over them.
         uc.reg_write(A.UC_ARM64_REG_PC, uc.reg_read(A.UC_ARM64_REG_PC) + 4)
         return 1
 
@@ -117,10 +155,42 @@ class TzLift:
         u = self.uc
         u.hook_add(UC_HOOK_INSN, self._on_mrs, None, 1, 0, A.UC_ARM64_INS_MRS)
         u.hook_add(UC_HOOK_INSN, self._on_msr, None, 1, 0, A.UC_ARM64_INS_MSR)
+        u.hook_add(UC_HOOK_INSN, self._on_sys, None, 1, 0, A.UC_ARM64_INS_SYS)
         u.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED
                    | UC_HOOK_MEM_FETCH_UNMAPPED, self._on_unmapped)
         if self.trace:
             u.hook_add(UC_HOOK_CODE, self._on_code)
+        # capture the EL3->S-EL1 cold-init eret (0x865002d8) and stop there: the
+        # S-EL1 body (QSEE) beyond it is a separate OS, out of scope for this lift.
+        u.hook_add(UC_HOOK_CODE, self._on_handoff, None,
+                   HANDOFF_ERET, HANDOFF_ERET)
+
+    def _on_handoff(self, uc, addr, size, user):
+        self.handoff = {
+            "elr_el3": self.sysregs.get((3, 6, 4, 0, 1), 0),
+            "spsr_el3": self.sysregs.get((3, 6, 4, 0, 0), 0),
+            "x0": uc.reg_read(A.UC_ARM64_REG_X0), "x1": uc.reg_read(A.UC_ARM64_REG_X1),
+            "x2": uc.reg_read(A.UC_ARM64_REG_X2), "x3": uc.reg_read(A.UC_ARM64_REG_X3),
+        }
+        uc.emu_stop()
+
+    # -- APCS handshake model --------------------------------------------------
+    def _install_apcs(self):
+        from unicorn import UC_HOOK_MEM_WRITE
+        for p in APCS_PAGES:
+            self._map(p, PAGE)        # mapped RAM so these are not "unmapped MMIO"
+        # latch: a write to the command register sets both ack status words
+        self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_apcs_cmd, None,
+                         APCS_CMD, APCS_CMD + 4)
+
+    def _on_apcs_cmd(self, uc, access, addr, size, value, user):
+        cmd = value & 0xFFFFFFFF
+        uc.mem_write(APCS_STATUS, struct.pack("<I", cmd))
+        uc.mem_write(APCS_STATUS2, struct.pack("<I", cmd))
+        self.apcs_log.append((uc.reg_read(A.UC_ARM64_REG_PC), cmd))
+        if self.trace:
+            log(f"APCS cmd={cmd:#x} -> ack bit{cmd.bit_length()-1 if cmd else '-'}")
+        return True
 
     # -- run -------------------------------------------------------------------
     def run(self, max_insns=200000, x0=0, x30=0):
@@ -128,7 +198,8 @@ class TzLift:
         self.uc.reg_write(A.UC_ARM64_REG_X30, x30)
         try:
             self.uc.emu_start(ENTRY, 0, count=max_insns)
-            stop = "count/until reached"
+            stop = "EL3 cold-init complete: eret handoff to S-EL1" if self.handoff \
+                else "count/until reached"
         except UcError as e:
             stop = f"{e} at pc={self.uc.reg_read(A.UC_ARM64_REG_PC):#x}"
         return stop
@@ -188,6 +259,14 @@ class TzLift:
                  (3,6,1,1,2):"CPTR_EL3",(3,4,2,0,0):"TTBR0_EL2",(3,4,1,0,0):"SCTLR_EL2"}
         for k, v in self.sysregs.items():
             print(f"  {names.get(k, str(k)):12} = {v:#x}")
+        if self.apcs_log:
+            cmds = ", ".join(f"{c:#x}@{pc:#x}" for pc, c in self.apcs_log)
+            print(f"\nAPCS handshake commands answered ({len(self.apcs_log)}): {cmds}")
+        if self.handoff:
+            h = self.handoff
+            print(f"\nEL3 -> S-EL1 handoff (eret at {HANDOFF_ERET:#x}):")
+            print(f"  ELR_EL3 = {h['elr_el3']:#x}   SPSR_EL3 = {h['spsr_el3']:#x}")
+            print(f"  x0={h['x0']:#x} x1={h['x1']:#x} x2={h['x2']:#x} x3={h['x3']:#x}")
         print(f"\nMMIO touches in order ({len(self.mmio)} total, first 40):")
         seen = []
         for pc, addr, size, kind in self.mmio:
@@ -207,12 +286,15 @@ def main():
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--mmio-fill", type=lambda s: int(s, 0), default=None,
                     help="byte to back new MMIO read pages with, e.g. 0xff to pass poll loops")
+    ap.add_argument("--no-apcs", action="store_true",
+                    help="disable the APCS cold-init handshake model (TZ will stall at it)")
     ap.add_argument("--x0", type=lambda s: int(s, 0), default=0)
     ap.add_argument("--x30", type=lambda s: int(s, 0), default=0)
     ap.add_argument("--dispatch", type=lambda s: int(s, 0), default=None,
                     help="jump straight to the x20 dispatcher with this w28 index and test x20 deref")
     args = ap.parse_args()
-    lift = TzLift(args.image, trace=args.trace, mmio_fill=args.mmio_fill)
+    lift = TzLift(args.image, trace=args.trace, mmio_fill=args.mmio_fill,
+                  apcs=not args.no_apcs)
     if args.dispatch is not None:
         lift.exercise_dispatcher(args.dispatch, max_insns=args.max_insns)
         return 0

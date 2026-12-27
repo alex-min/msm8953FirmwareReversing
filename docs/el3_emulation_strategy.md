@@ -234,22 +234,56 @@ the A53 `CPUACTLR` write, i.e. TZ's early CPU setup.
 | 6 | r32 | `0x0b110010` | `0x865017cc` | APCS block |
 | 7 | r32 | `0x0b1c0858` | `0x865017fc` | APCC handshake status |
 
-**The first hard-stop is an APCC handshake poll**, matching the `#3` prediction for
-mailbox/handshake registers. At `0x86501850`–`0x86501858` TZ writes a command to
-`[0x0b1c0850]` then `ldr w14,[0x0b1c0858]; tbz w14,#0, <back>` — spins until bit0
-of the status register sets. With a zero model it never sets, so the run parks
-there. `--mmio-fill 0xff` satisfies the poll and the run advances to a further init
-region (`pc 0x86500c64`), newly touching `0x0b012000` (APCS) and `0x0194d000`
-(TCSR) — demonstrating the **trace-first, then model only what's hit** loop the
-QEMU section recommends. These `0x0b…` addresses are the same register family
-FINDINGS flagged in the `0x02000502` allowlist as a probable IPC/doorbell block;
-the lift confirms TZ reads them during cold init.
+**The first hard-stop was an APCC handshake poll**, matching the `#3` prediction for
+mailbox/handshake registers (the `0x0b…` family FINDINGS flagged in the `0x02000502`
+allowlist as a probable IPC/doorbell block).
 
-> [!caution]
-> `--mmio-fill 0xff` is a *tracing* aid, not a model: forcing all poll bits set can
-> steer data-dependent branches the wrong way. It reveals surface; it does not prove
-> the path. The faithful next step is a thin APCC/APCS model (the hard-stop register
-> at `0x0b1c0858` first), reusable by both the lift and a QEMU-system machine.
+### APCS handshake model (0x865017ec)
+
+The function at `0x865017ec` is a command/acknowledge FSM around base `x8 =
+0x0b1c0858`: command register at `[x8-8] = 0x0b1c0850`, two ack-status words at
+`[x8] = 0x0b1c0858` and `[x8+0x58] = 0x0b1c08b0`. TZ writes a command code and polls
+the ack **bit = log2(cmd)** (`1`→bit0, `2`→bit1, `4`→bit2, `8`→bit3) in both status
+words; one step (`0x8650183c`) waits for a bit to **clear**, so a new command must
+drop the previous ack. The faithful model is therefore a **latch**: on a write to
+the command register, set both status words to the written value. `tz_lift.py`
+implements exactly this (`_on_apcs_cmd`, on by default; `--no-apcs` disables it and
+reproduces the original stall at `0x86501854`). No `--mmio-fill` hack is needed.
+
+With the model in place TZ answers commands `0x1`→bit0 then `0x4`→bit2 and runs
+straight past the handshake.
+
+### Full EL3 cold init to the S-EL1 handoff
+
+Two more faithful fakes carry TZ through the rest of cold init:
+
+- **`CurrentEL` reads as EL3** (`3<<2`). The lift runs guest code at EL1 but *is* the
+  EL3 firmware; `0x86508234` (`mrs currentel; lsr #2; and #3`) gates the EL3
+  page-table setup on the result being `1` or `3`, so leaving it `0` aborted the
+  mapping with `-1`.
+- **SYS-class maintenance is a no-op** (`tlbi`/`ic`/`dc`/`at`, hooked via
+  `UC_ARM64_INS_SYS`). `tlbi alle3` at `0x86507868` is EL3-only and faulted at EL1;
+  the MMU-off lift holds no real TLB/caches, so stepping over them is sound.
+
+With those, the lift executes TZ's **entire EL3 bring-up** — 43 system-register
+writes, including the real MMU enable `SCTLR_EL3 = 0x81005` (M|C|I|WXN), `TTBR0_EL3
+= 0x86516000`, `MAIR_EL3 = 0xeeffaabb440400`, `TCR_EL3 = 0x1351c` — and reaches the
+cold-init **`eret` at `0x865002d8`**, where it stops cleanly (the S-EL1 body beyond
+it is a separate OS). The captured EL3 → S-EL1 handoff contract:
+
+| field | value | meaning |
+| --- | --- | --- |
+| `ELR_EL3` | `0x86540000` | TZ's own 667 KB segment — the secure-EL1 body (QSEE) |
+| `SPSR_EL3` | `0x1c5` | target `M=0x5` (EL1h), `DAIF` masked |
+| `x0` | `0x865131a8` | handoff arg (`*[0x86513198]`) |
+| `x1` | `0x0` | |
+| `x2` | `0x86505000` | in-image pointer passed to S-EL1 |
+| `x3` | `0x86508320` | in-image pointer (the exception-table helper) |
+
+So the `0x86500000` segment is the **EL3 monitor** (cold init + vectors + the SMC
+dispatcher where the `x20` handlers live), which `eret`s to the **S-EL1 QSEE** at
+`0x86540000`. This extends the [[The SBL1 → TZ handoff contract]] forward by one
+stage, derived by execution rather than disassembly.
 
 ### Dispatcher exercise: x20 (and x28) are caller-controlled
 
