@@ -261,6 +261,16 @@ setup at the hand-off point is the remaining decompiler (REVA) task.
 | PRNG | `0x000e3000` ✓ | returns 0 → silently weak/degenerate | silent |
 | Watchdog / restart (PSHOLD) | `0x004ab000` ✓ | write-only pet; harmless unless status read | safe-zero |
 
+> [!success]
+> **Observed at the TZ entry (not just predicted).** The very first check in
+> `tz.mbn` (`0x86501538`, reached from `0x86500000`) reads two boot-config MMIO
+> registers before anything else: a **GCC** register at `0x1815008` (GCC base
+> `0x1800000`; not a named clock, so a reset/boot register) masked with `0x38`, and
+> a **TCSR** register at `0x1940000` (inside the TCSR syscon `0x1937000`+`0x30000`,
+> per the DT). Both gate cold/warm behaviour, so a zero model here risks **silent
+> divergence** at the first instruction — they belong in the hard-to-get-right set,
+> and confirm GCC and TCSR as genuine first-touch dependencies.
+
 Reading of the three classes:
 
 - **Hard-stop (build first).** Anything the code *polls*: clock/PLL status, timer,
