@@ -213,15 +213,35 @@ at `0x86500150`, confirming the FINDINGS value via a second site), masks `DAIF`
 A cold/warm flag at `0x8650f154` gates re-init. `SP_EL3`/`SCTLR_EL3.M` are not
 touched in the first block — set later, not inherited.
 
+**The full EL3 MMU/stack bring-up is recovered** (`0x86500068`–`0x865000c0`),
+which is exactly the state a harness or QEMU machine must reproduce:
+
+| Item | Value | How |
+| --- | --- | --- |
+| early per-CPU stack | `0x8650f190 + 0x100*cpu_idx` | inside the `0x86509000` LOAD (file-backed, not separate scratch) |
+| `TTBR0_EL3` | `0x86516000` | helper `0x86500d60`; page tables baked into `tz.mbn`'s own `0x86516000` LOAD segment |
+| `MAIR_EL3` | `0x00ee_ffaa_bb44_0400` | helper `0x86500d40` (movz/movk) |
+| `TCR_EL3` | built at `0x86500d54` (`movz`/`movk`) | needs careful field decode |
+| `SCTLR_EL3` | `0x81005` | literal `0x86500160`; M\|C\|I\|WXN (MMU+caches+write-xor-execute) |
+| real per-CPU stack | `*0x86500380 + 0x800*cpu_idx` | helper `0x86500344`, set after MMU on |
+| post-MMU entry | `br 0x865010e0` | literal `0x86500168` |
+
+So TZ: sets a temp stack → programs `TTBR0`/`MAIR`/`TCR` → `ic iallu; tlbi alle3`
+→ switches to the real stack → writes `SCTLR_EL3` to **enable the MMU** → `br`s to
+`0x865010e0`. MMU-off at entry, fully TZ-owned, confirming the architectural
+prior above.
+
 **`0x866fd000` is TZ-internal metadata, not an SBL1 scratch area.** The `PT_NULL`
 segment there carries a structured descriptor table from `tz.mbn`'s own file image
 (not a hash/cert blob; it contains e.g. `0x00180000`, the `sbl1` partition offset).
 Reference counts settle ownership: **`sbl1.mbn` references `0x866fd000` zero times**
-(word-literal scan), while **`tz.mbn` references it at four code/data sites**
-(`~0x865e82f8`–`0x865fe028`) plus the two ELF `p_vaddr` fields. So TZ populates and
-consumes it; nothing shows SBL1 pre-filling it. (Caveat: a `movw/movt`-encoded
-address in SBL1 would not appear as a word literal — the REVA follow-up should
-confirm against the decompiler.)
+(word-literal scan), while **`tz.mbn` holds four pointers to it in its own data
+segments** (`~0x865e82f8`–`0x865fe028`; they decode as data words, not code,
+i.e. a pointer table into the region) plus the two ELF `p_vaddr` fields. The
+segment is **not BSS** — it has file content (`filesz=0x1ac8`), so it is
+initialized TZ data, not zero-backed scratch. TZ ships and references it; nothing
+shows SBL1 pre-filling it. (Caveat: a `movw/movt`-encoded address in SBL1 would not
+appear as a word literal — the REVA follow-up should confirm against the decompiler.)
 
 **The AArch32→AArch64 transition is indirect.** `sbl1.mbn` holds a boot-image
 descriptor at `0x0804ebf0` giving `(load_base, entry) = (0x86500000, 0x86500000)`
