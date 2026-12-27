@@ -30,6 +30,11 @@ MMIO_PAGES = {
     # 0x10f068 routine zero-fills all of it byte-by-byte (~0.5 M instructions);
     # small structs also live just below (0x08002ff0, copied from 0x1002a8).
     0x08000000: 0x100000,
+    # BLSP1_UART1 (serial@78af000, DT reg 0x078af000 0x200). SBL1 writes its boot
+    # console here; pre-mapped so pbl/uart.py can seed the read-only FIFO-geometry
+    # register before SBL1's device-open reads it (the lazy mapper would hand back
+    # a zero page first). Without it the console-write loop spins forever.
+    0x078AF000: 0x1000,
 }
 
 # --- key PBL addresses ------------------------------------------------------
