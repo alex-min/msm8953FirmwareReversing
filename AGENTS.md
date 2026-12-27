@@ -30,7 +30,8 @@ All research notes live in `docs/`.
   step over `msr`-immediate PSTATE writes Unicorn can't execute. `--audit-dispatch` sweeps
   all 49 EL3 dispatch-table handlers with `x20` pointing at a sentinel-filled caller buffer
   and maps each handler's caller-pointer footprint, tagging nested dereferences read vs write
-  (FINDINGS "x20 audit: dynamic whole-table cross-check"). Results in the EL3 strategy
+  (FINDINGS "x20 audit: dynamic whole-table cross-check"); `--audit-dispatch-warm` first runs
+  EL3 cold-init to the handoff so gated, state-dependent handler paths are exercised. Results in the EL3 strategy
   note, "Userspace lift results", and FINDINGS "PBL emulation harness: first runs" / the
   Next-steps success block.
 

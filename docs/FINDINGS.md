@@ -2303,6 +2303,17 @@ write. **Still no exploit.**
 > its length is caller-controlled and bounded (a potential over-read), which this probe
 > cannot settle on its own.
 
+> [!success]
+> **Cold-probe caveat closed: the warm (post-cold-init) sweep agrees.**
+> `tz_lift.py --audit-dispatch-warm` runs EL3 cold-init to the S-EL1 handoff before each
+> handler, so the context-save areas and globals cold-init builds are in place and the
+> state-dependent (gated) paths the cold probe could not reach are now exercised. The result
+> is the same: the identical three handlers (`0x06`/`0x07`/`0x0b`) read the caller pointer,
+> and **no handler writes through it** — now confirmed with the gated paths reachable. The
+> only difference from the cold sweep is `0x2b` reading one extra offset (`+0x10`). So the
+> "data flow is TZ→EL1, read-only through caller pointers" conclusion holds both cold and
+> warm — still no arbitrary EL3 write via `x20`.
+
 > [!tip]
 > **`0x0b` lead resolved — fixed length, and gated.** Static read of the handler
 > (`0x865021c4`): it takes `x25 = [x20+8]` (the caller pointer), and only if the check at
@@ -2476,10 +2487,11 @@ returning misleading success.
       `handle[0xdc]`, so the chunked-transfer loop at `0x08041f3e` gets a non-zero max
       transfer and SBL1 boots through (see the zero-size-loop correction above). The field is
       never written in the current boot — find the detection branch the harness skips.
-- [ ] **Workable harness task 2:** drive SMCs into QSEE *after* cold-init. `--audit-dispatch`
-      enters handlers cold; a post-cold-init entry (snapshot the QSEE park state, set up an
-      EL3 SMC trap frame, invoke the dispatcher) would exercise state-dependent handler paths
-      the cold probe cannot.
+- [x] **Workable harness task 2 (done):** exercise handlers *after* EL3 cold-init.
+      `tz_lift.py --audit-dispatch-warm` runs cold-init to the S-EL1 handoff before each
+      handler; result matches the cold sweep and still shows no write through a caller
+      pointer with gated paths reachable. (A fuller version would also set up a NS→EL3 SMC
+      trap frame rather than entering the dispatcher directly.)
 - [ ] **Lead from the fuse trace:** pin the destination `r4` of the PBL's 256-bit fuse-secret
       copy (`0x10b7b8`), its lifetime, and whether it falls within the Firehose peek range —
       the open question behind [[What the PBL actually reads from the fuses (consumption
