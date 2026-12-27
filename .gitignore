@@ -1,8 +1,17 @@
-# Raw firmware images — OEM copyrighted blobs, keep local only.
+# Raw firmware images.
+# tz.mbn, sbl1.mbn and emmc_appsboot.mbn are the subjects of the analysis but
+# are not tracked. They are byte-identical to the copies in the stock sakura
+# fastboot ROM (d1s-sakura-india-p-stable-symbols-20200508) and can be
+# recovered from it; the hashes are recorded in FINDINGS.md.
 *.mbn
 *.img
 # BootROM/PBL dumps and other raw binary extracts (e.g. GPT, partition dumps)
 *.bin
+
+# Exception: the Firehose programmer is tracked. The peek/poke finding is
+# about this exact binary, and the notes cite its command table offset,
+# build identity strings and hash, so the analysis is not checkable without it.
+!prog_emmc_firehose_8953_ddr.mbn
 
 # Ghidra project state
 *.gpr
@@ -17,3 +26,11 @@ FWRE.*
 # Local Python env for the PBL emulation harness (harness/)
 .venv/
 __pycache__/
+
+# kernel module build output
+tools/tzprobe/*.o
+tools/tzprobe/*.ko
+tools/tzprobe/*.mod
+tools/tzprobe/*.mod.c
+tools/tzprobe/.*.cmd
+tools/tzprobe/.tmp_*
