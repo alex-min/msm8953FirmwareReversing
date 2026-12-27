@@ -125,13 +125,15 @@ Ranked best-first by result-per-day, with what each uniquely establishes:
 > handful of questions that need a real EL3 core.
 
 > [!important]
-> **Maintainer decision (2026-12-27): use QEMU *system*, not user/Unicorn-lift.**
-> The dynamic path is `qemu-system-aarch64`, which models EL3 faithfully, rather
-> than the Unicorn EL1-lift (effectively "user-mode" single-image emulation). This
-> accepts option (b)'s device-model cost in exchange for real EL3/`eret`/MMU/secure
-> semantics — the things [[Unicorn 2.x does not execute AArch64 EL3]] rules out. The
-> spec is [[Running tz.mbn under QEMU system]] below; the Unicorn EL1-lift is parked
-> (its SMC-service cycle is still proven in `harness/el3_probe.py` if ever needed).
+> **Maintainer decision (2026-12-27).** First call was QEMU *system* over the
+> Unicorn EL1-lift — spec kept at [[Running tz.mbn under QEMU system]] for when
+> `qemu-system-aarch64` is available (it is not installed here, and the network is
+> down). Superseding note the same day: **"qemu user should do"** — i.e. the
+> userspace/function-lift path is acceptable. Since the `qemu-aarch64` *user* binary
+> is also absent offline (only a 32-bit `qemu-arm` apk is cached, which cannot run
+> AArch64), that path is realized with **Unicorn, the library form of qemu-user's
+> TCG engine** — see [[Userspace lift results]] below, which actually ran. Both
+> paths are documented; the lift is what produced empirical data offline.
 
 ## Running tz.mbn under QEMU system
 
@@ -206,6 +208,48 @@ no model: the page tables are in-image and QEMU walks them.
    offsets TZ touches, in order — which **empirically produces the real
    dependency order** that the table below only predicts, with no model-building up
    front. Do this first; model only what it actually hits.
+
+## Userspace lift results
+
+> [!success]
+> `harness/tz_lift.py` ran `tz.mbn` from `0x86500000` in userspace-style emulation
+> (Unicorn at EL1; EL3/EL2 `msr`/`mrs` faked through a shadow sysreg file; MMU off;
+> MMIO mapped-and-logged on demand). This is the qemu-user path realized offline,
+> and it produced real cold-init data rather than a spec.
+
+**EL3 register writes match the static analysis** — independent confirmation from a
+*running* trace, not disassembly: `SCR_EL3 = 0xe00`, `VBAR_EL3 = 0x86504000`,
+`DAIF = 0x1c0`. The run also captures `CPACR_EL1 = 0x300000` (enables FP/SIMD) and
+the A53 `CPUACTLR` write, i.e. TZ's early CPU setup.
+
+**The cold-init MMIO order, observed** (zero-model, first touches in order):
+
+| # | Access | Address | PC | What |
+| --- | --- | --- | --- | --- |
+| 1 | r64 | `0x01815008` | `0x86501544` | GCC boot/reset check (`& 0x38`) |
+| 2 | r64 | `0x01940000` | `0x8650155c` | TCSR boot-config |
+| 3 | r32 | `0x086007ac` | `0x865001e4` | IMEM/low-RAM read |
+| 4 | r32 | `0x00000000` | `0x86507364` | null read (zeroed state) |
+| 5 | r32 | `0x0b010010` | `0x865017b8` | APCS block |
+| 6 | r32 | `0x0b110010` | `0x865017cc` | APCS block |
+| 7 | r32 | `0x0b1c0858` | `0x865017fc` | APCC handshake status |
+
+**The first hard-stop is an APCC handshake poll**, matching the `#3` prediction for
+mailbox/handshake registers. At `0x86501850`–`0x86501858` TZ writes a command to
+`[0x0b1c0850]` then `ldr w14,[0x0b1c0858]; tbz w14,#0, <back>` — spins until bit0
+of the status register sets. With a zero model it never sets, so the run parks
+there. `--mmio-fill 0xff` satisfies the poll and the run advances to a further init
+region (`pc 0x86500c64`), newly touching `0x0b012000` (APCS) and `0x0194d000`
+(TCSR) — demonstrating the **trace-first, then model only what's hit** loop the
+QEMU section recommends. These `0x0b…` addresses are the same register family
+FINDINGS flagged in the `0x02000502` allowlist as a probable IPC/doorbell block;
+the lift confirms TZ reads them during cold init.
+
+> [!caution]
+> `--mmio-fill 0xff` is a *tracing* aid, not a model: forcing all poll bits set can
+> steer data-dependent branches the wrong way. It reveals surface; it does not prove
+> the path. The faithful next step is a thin APCC/APCS model (the hard-stop register
+> at `0x0b1c0858` first), reusable by both the lift and a QEMU-system machine.
 
 ## The SBL1 → TZ handoff contract
 

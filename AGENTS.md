@@ -23,6 +23,9 @@ All research notes live in `docs/`.
   (`.venv/bin/python harness/el3_probe.py`; needs `keystone-engine`). No firmware required.
 - `harness/mbn.py` — capstone ELF helper for the `.mbn` images (VA read/disasm/word-search);
   the independent cross-check tool, used for the handoff derivation.
+- `harness/tz_lift.py` — runs `tz.mbn` at EL1 (qemu-user-style via Unicorn): fakes EL3/EL2
+  `msr`/`mrs`, MMU off, logs MMIO to trace cold init. `--mmio-fill 0xff` passes poll loops.
+  Results in the EL3 strategy note, "Userspace lift results".
 
 Where notes disagree, `docs/FINDINGS.md` wins — it carries the later corrections.
 
