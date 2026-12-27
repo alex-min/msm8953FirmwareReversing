@@ -25,7 +25,11 @@ All research notes live in `docs/`.
   the independent cross-check tool, used for the handoff derivation.
 - `harness/tz_lift.py` — runs `tz.mbn` at EL1 (qemu-user-style via Unicorn): fakes EL3/EL2
   `msr`/`mrs`, MMU off, logs MMIO to trace cold init. `--mmio-fill 0xff` passes poll loops.
-  Results in the EL3 strategy note, "Userspace lift results".
+  `--into-qsee` continues through the EL3→S-EL1 eret into the QSEE secure-EL1 body (which
+  cold-inits ~1.34M instructions to a `b .` park at `0x86577844`); it adds `_on_pstate` to
+  step over `msr`-immediate PSTATE writes Unicorn can't execute. Results in the EL3 strategy
+  note, "Userspace lift results", and FINDINGS "PBL emulation harness: first runs" / the
+  Next-steps success block.
 
 Where notes disagree, `docs/FINDINGS.md` wins — it carries the later corrections.
 

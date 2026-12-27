@@ -55,7 +55,8 @@ def log(*a):
 
 
 class TzLift:
-    def __init__(self, path, trace=False, mmio_fill=None, apcs=True):
+    def __init__(self, path, trace=False, mmio_fill=None, apcs=True, into_qsee=False):
+        self.into_qsee = into_qsee   # continue through the eret into the S-EL1 body
         self.img = Image(path)
         if not self.img.is64:
             raise ValueError("tz.mbn should be AArch64")
@@ -129,6 +130,20 @@ class TzLift:
         uc.reg_write(A.UC_ARM64_REG_PC, uc.reg_read(A.UC_ARM64_REG_PC) + 4)
         return 1
 
+    def _on_pstate(self, uc, addr, size, user):
+        # MSR-immediate PSTATE writes (msr daifset/daifclr/spsel/pan/..., #imm) set
+        # interrupt-mask and mode bits. Unicorn's AArch64 model raises UC_ERR_EXCEPTION
+        # on them, and the lift has no interrupt/exception machinery for them to affect,
+        # so step over them. The MSR-immediate form is not caught by the INS_MSR hook
+        # (register form only); gate on the system-instruction opcode space (0xD5...)
+        # so ordinary instructions are not decoded.
+        word = int.from_bytes(uc.mem_read(addr, 4), "little")
+        if word >> 24 != 0xD5:
+            return
+        ins = next(self.img.cs.disasm(word.to_bytes(4, "little"), addr), None)
+        if ins and ins.mnemonic == "msr" and "#" in ins.op_str:
+            uc.reg_write(A.UC_ARM64_REG_PC, addr + 4)
+
     # -- MMIO (unmapped) -------------------------------------------------------
     def _on_unmapped(self, uc, access, addr, size, value, user):
         pc = uc.reg_read(A.UC_ARM64_REG_PC)
@@ -160,19 +175,27 @@ class TzLift:
                    | UC_HOOK_MEM_FETCH_UNMAPPED, self._on_unmapped)
         if self.trace:
             u.hook_add(UC_HOOK_CODE, self._on_code)
-        # capture the EL3->S-EL1 cold-init eret (0x865002d8) and stop there: the
-        # S-EL1 body (QSEE) beyond it is a separate OS, out of scope for this lift.
+        if self.into_qsee:
+            u.hook_add(UC_HOOK_CODE, self._on_pstate)
+        # capture the EL3->S-EL1 cold-init eret (0x865002d8); by default stop there
+        # (the S-EL1 body, QSEE, is a separate OS), or with --into-qsee continue into it.
         u.hook_add(UC_HOOK_CODE, self._on_handoff, None,
                    HANDOFF_ERET, HANDOFF_ERET)
 
     def _on_handoff(self, uc, addr, size, user):
+        if self.handoff is not None:
+            return
         self.handoff = {
             "elr_el3": self.sysregs.get((3, 6, 4, 0, 1), 0),
             "spsr_el3": self.sysregs.get((3, 6, 4, 0, 0), 0),
             "x0": uc.reg_read(A.UC_ARM64_REG_X0), "x1": uc.reg_read(A.UC_ARM64_REG_X1),
             "x2": uc.reg_read(A.UC_ARM64_REG_X2), "x3": uc.reg_read(A.UC_ARM64_REG_X3),
         }
-        uc.emu_stop()
+        # Default: stop here, the S-EL1 body (QSEE) is a separate OS. With --into-qsee,
+        # let the eret proceed (it consumes ELR_EL1, mirrored to the S-EL1 entry) and
+        # keep running so the first QSEE instructions and their faults are observed.
+        if not self.into_qsee:
+            uc.emu_stop()
 
     # -- APCS handshake model --------------------------------------------------
     def _install_apcs(self):
@@ -198,8 +221,14 @@ class TzLift:
         self.uc.reg_write(A.UC_ARM64_REG_X30, x30)
         try:
             self.uc.emu_start(ENTRY, 0, count=max_insns)
-            stop = "EL3 cold-init complete: eret handoff to S-EL1" if self.handoff \
-                else "count/until reached"
+            if self.into_qsee:
+                pc = self.uc.reg_read(A.UC_ARM64_REG_PC)
+                stop = (f"ran into QSEE S-EL1, stopped at pc={pc:#x} (count reached)"
+                        if pc >= 0x86540000 else "count/until reached")
+            elif self.handoff:
+                stop = "EL3 cold-init complete: eret handoff to S-EL1"
+            else:
+                stop = "count/until reached"
         except UcError as e:
             stop = f"{e} at pc={self.uc.reg_read(A.UC_ARM64_REG_PC):#x}"
         return stop
@@ -292,9 +321,11 @@ def main():
     ap.add_argument("--x30", type=lambda s: int(s, 0), default=0)
     ap.add_argument("--dispatch", type=lambda s: int(s, 0), default=None,
                     help="jump straight to the x20 dispatcher with this w28 index and test x20 deref")
+    ap.add_argument("--into-qsee", action="store_true",
+                    help="continue through the EL3->S-EL1 eret into the QSEE body")
     args = ap.parse_args()
     lift = TzLift(args.image, trace=args.trace, mmio_fill=args.mmio_fill,
-                  apcs=not args.no_apcs)
+                  apcs=not args.no_apcs, into_qsee=args.into_qsee)
     if args.dispatch is not None:
         lift.exercise_dispatcher(args.dispatch, max_insns=args.max_insns)
         return 0

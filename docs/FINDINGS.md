@@ -2261,7 +2261,19 @@ returning misleading success.
 > no-op'd, TZ completes MMU bring-up (`SCTLR_EL3=0x81005`) and `eret`s to the **S-EL1
 > body (QSEE) at `0x86540000`** (`SPSR_EL3=0x1c5`, EL1h). The `0x86500000` segment is the
 > EL3 monitor; `0x86540000` is secure-EL1. See [[EL3 emulation strategy for MSM8953]],
-> "Full EL3 cold init to the S-EL1 handoff". Next frontier: the S-EL1 QSEE entry.
+> "Full EL3 cold init to the S-EL1 handoff".
+>
+> **QSEE S-EL1 now boots in the lift (`tz_lift.py --into-qsee`).** Letting the eret
+> proceed (it consumes `ELR_EL1`, mirrored to `0x86540000`) carries execution into the
+> QSEE secure-EL1 body, which runs **~1.34M instructions** of cold init across
+> `0x86540000..0x8658ad70` and settles at a `b .` park at `0x86577844`. One faithful
+> addition was needed: `msr`-immediate PSTATE writes (`msr daifset/daifclr, #imm`) raise
+> `UC_ERR_EXCEPTION` in Unicorn and are not caught by the register-form INS_MSR hook, so
+> `_on_pstate` steps over them (interrupt-masking has nothing to affect in the lift). The
+> `b .` is a wait/park; whether it is boot-complete-park (awaiting an SMC/interrupt the
+> lift cannot deliver) or an error park is not yet determined. So the chain now
+> demonstrably runs **PBL auth → (SBL1→TZ handoff contract) → EL3 cold init → QSEE S-EL1
+> cold init**, the TZ side executing end to end in emulation.
 
 - [ ] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. Prioritise `0x86502420` (uses `[x20+0xf8]`, `[x20+0x100]`,
