@@ -8,7 +8,9 @@
 > All analysis is on the requester's own device.
 > No exploit yet — see [[Central finding: TZ dereferences EL1-controlled pointers]]
 > for the live lead and [[The route to EL2, and why it runs through EL3]] for why it may
-> not pay off.
+> not pay off. The EL3 monitor dispatch table is now fully audited (all bounded/benign); the
+> newest and richest open front is the QSEE secure-EL0 syscall surface, mapped in
+> [[QSEE S-EL1 syscall dispatch (the S-EL0 trusted-app boundary)]].
 
 > [!info]
 > Everything below is evidence-backed from the binary unless marked as inference.
