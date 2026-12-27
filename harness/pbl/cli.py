@@ -15,6 +15,7 @@ from .plls import AlphaPlls
 from .sdc import SdcController, EmmcImage
 from .devices import DeviceModel
 from .crypto import CryptoEngine
+from .timer import FreeRunningTimer
 from .dwc3 import Dwc3
 from .rom import RomGuard
 from .usbip import HostBridge, UsbipServer
@@ -90,7 +91,7 @@ def parse_args(argv=None, description=""):
 
 
 def build_models(args):
-    models = [DeviceModel(), RomGuard(), Dwc3(), CryptoEngine()]
+    models = [DeviceModel(), RomGuard(), Dwc3(), CryptoEngine(), FreeRunningTimer()]
     gcc = ClockController(GCC_BASE, "gcc")
     # Branches the kernel driver does not list; evidence is the PBL's own
     # enable-and-wait-for-CLK_OFF-clear at 0x116ef4 / 0x116f1c.

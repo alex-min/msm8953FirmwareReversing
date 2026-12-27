@@ -19,6 +19,9 @@ from .model import Model
 STUB_OR = {
     0x0B12102C: 0x4,  # timer block 0x0b121000: PBL writes 0x13 to +0x28, sets
     # +0x2c bit0 and polls +0x2c bit2 until SET (wait_for_bit at 0x117310)
+    0x000E1140: 0x2000000,  # SBL1 crypto/PRNG region status: bit25 ready (bit26
+    # error stays clear) for the handshake at sbl1 0x080181ea
+    0x000E1004: 0x1,  # SBL1 0xe1000 mailbox: bit0 RX-ready (probe) at 0x8018196
 }
 
 ACCESS_KIND = {  # Unicorn 2 passes the raw uc_mem_type enum to unmapped hooks
@@ -58,4 +61,4 @@ class DeviceModel(Model):
 
     def describe(self):
         for addr in sorted(self.hits):
-            yield addr, self.hits[addr], f"timer +0x2c: OR {STUB_OR[addr]:#x} on read"
+            yield addr, self.hits[addr], f"stub {addr:#x}: OR {STUB_OR[addr]:#x} on read"
