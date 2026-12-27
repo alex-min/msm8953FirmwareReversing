@@ -2317,6 +2317,35 @@ write. **Still no exploit.**
 > "data flow is TZ→EL1, read-only through caller pointers" conclusion holds both cold and
 > warm — still no arbitrary EL3 write via `x20`.
 
+#### Static follow-up on the flagged handlers (2026-12-27)
+
+The handlers the audit flagged for a closer static read all turn out bounded or benign; the
+caller values they take are clamped, stored for deferred use, or used only as small selectors.
+
+- **The generic caller-struct copy `0x86505000` is bounded.** It does
+  `csel x19, x1, x3, ls` — the copy length is `min(requested, cap)` — then
+  `memcpy(0x86507268)`. So every handler that routes a caller pointer through it (incl. `0x0b`,
+  `x1 = x3 = 0x210`) gets a capped read. No caller-controlled length reaches the copy unclamped.
+- **Handlers `0x21` (`0x8650247c`) and `0x2a` (`0x8650257c`) store caller values into a
+  TZ-owned object, not a caller address.** `0x21` writes `[x20+8/0x10/0x18/0x20]` into an
+  allocator result `x25` (fields `+0,+8,+0x10,+0x18`) and tags `[x25+0x208]=5`; `0x2a` stores
+  `[x20+8]`/`[x20+0x10]` into a global at `+0x60` and makes an **indirect call through a
+  function pointer read from that global (`[x19+0x10]`), not from caller data**. These are a
+  *deferred-use* surface — the stored values' later use is the thing to check — not an
+  immediate dereference.
+- **The two 64→32 "truncation" getters `0x2f`/`0x30` are harmless.** `0x2f` (`0x865025d0` →
+  `0x86505b1c`) is a **cache-size getter**: it reads `CCSIDR_EL1`/`CSSELR_EL1` and returns
+  `sets × assoc × linesize`; the caller's 32-bit arg is coerced to a cache-level 0/1 selector
+  (`cmp w0,#0; cset w9; msr csselr_el1`), never an index. `0x30` (`0x865025e8` → `0x86505860`)
+  returns the **constant `0x3000`**. The `ubfx …,#0,#0x20` only zero-extends that small value
+  into the `[x20]` return slot — no pointer truncation, nothing feeding a later range check.
+- **The mapping/attribute path (`0x31`/`0x32` → `0x86503480` → `0x8650532c`)** page-rounds a
+  caller size and operates on a caller pointer, consistent with the already-bounded
+  [[The attribute routine is a page-table walker, and it is bounded]].
+
+Net: no new primitive. The remaining open sub-question is narrow — what the deferred-stored
+caller values in `0x21`/`0x2a` are used for on a *later* call.
+
 > [!tip]
 > **`0x0b` lead resolved — fixed length, and gated.** Static read of the handler
 > (`0x865021c4`): it takes `x25 = [x20+8]` (the caller pointer), and only if the check at
@@ -2482,11 +2511,11 @@ returning misleading success.
       --audit-dispatch`, see
       [[x20 audit: dynamic whole-table cross-check (`--audit-dispatch`, 2026-12-27)]]): only
       `0x06`/`0x07`/`0x0b` follow the caller pointer, all reads, none
-      writing through it; `0x0b`'s copy is a fixed `0x210` behind a gate. Remaining as a
-      static task: the cold-handler probe's floor does not exercise gated write paths, so
-      still confirm `0x8650247c` (offsets copied into an allocated object), `0x8650257c` (two
-      caller args into indirect callbacks), and the copy/zero helpers `0x8650532c` /
-      `0x86505478` for length validation on their post-cold-init paths.
+      writing through it; `0x0b`'s copy is a fixed `0x210` behind a gate. The flagged handlers
+      were then read statically (see "Static follow-up on the flagged handlers"): all bounded
+      or benign (`0x86505000` clamps to `min(len,cap)`; `0x21`/`0x2a` store caller values into
+      TZ objects; `0x2a`'s indirect call is through a TZ global). The one narrow leftover is
+      what the deferred-stored caller values in `0x21`/`0x2a` are used for on a later call.
 - [ ] **Workable harness task 1:** model the SBL1 block-device detection that fills
       `handle[0xdc]`, so the chunked-transfer loop at `0x08041f3e` gets a non-zero max
       transfer and SBL1 boots through (see the zero-size-loop correction above). The field is
@@ -2500,8 +2529,10 @@ returning misleading success.
       copy (`0x10b7b8`), its lifetime, and whether it falls within the Firehose peek range —
       the open question behind
       [[What the PBL actually reads from the fuses (consumption trace, 2026-12-27)]].
-- [ ] Resolve the two 64→32 truncation sites at `0x865025d0` / `0x865025e8` and check whether
-      their results feed later range checks.
+- [x] Resolve the two 64→32 truncation sites at `0x865025d0` / `0x865025e8` — **done**: `0x2f`
+      is a cache-size getter (`CCSIDR_EL1`; caller arg is an L1/L2 selector), `0x30` returns the
+      constant `0x3000`; the `ubfx` only zero-extends a small value into the return slot. Benign,
+      nothing feeds a later range check. See "Static follow-up on the flagged handlers".
 - [x] Confirm which handset this is — **sakura** (Redmi 6 Pro); stock images in `dumps/`
       hash byte-identical to the recorded values.
 - [ ] Confirm EDL works on the exact handset and read back a partition byte-for-byte against
