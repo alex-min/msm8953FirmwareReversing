@@ -54,9 +54,13 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
 - `dumps/*.bin` (`msm8953.bootrom.bin` = PBL/BootROM dump, load base `0x00100000`;
   `qfprom.bin` = QFPROM fuse dump, 28671 bytes, base `0x000A0000` — device-unique fuse
   data, potential keys/serials) — same policy, gitignored. The fuse dump is real
-  ground-truth config; note that loading it wholesale over `0x000A0000` crashes the PBL
-  early (its `0xa6010`/`0xa601c` values disagree with the empirically-tuned reset-contract
-  seeds in `machine.py`), so it is a lead to reconcile, not a drop-in.
+  ground-truth config and is now a working input: `pbl_harness.py --qfprom dumps/qfprom.bin`
+  overlays it at `0x000A0000` (machine.py, after the reset contract) and boots the PBL
+  through its full hardware-init path to SBL1. That path brings up extra NoC/CPU-bus RCGs
+  and self-clearing apply bits the simplified seeded path skips; they are modelled in
+  `cli.py` (six unlisted RCGs) and `devices.py` STUB_AND (0x0b111050/0x0b1d1050/0x01831018).
+  With `--qfprom` the real fuses override `--bootmode`/`--index`. See FINDINGS "Real QFPROM
+  fuses boot the PBL to SBL1".
 - `FWRE.gpr` / `FWRE.rep/` — Ghidra project for `tz.mbn`, gitignored via `FWRE.*`.
 - `.delta/` — agent worktree/clone staging, excluded only by local `.git/info/exclude`
   (not the committed `.gitignore`). Check `git status` before committing.

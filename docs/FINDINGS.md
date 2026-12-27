@@ -2150,12 +2150,41 @@ inside it), so these reads return real data. Many of SBL1's device polls are bou
 > engine, already modelled) and reaching the handoff; TZ itself executes only in the
 > separate `tz_lift` AArch64 track, which a bridge would start from the handoff state.
 
-**Fuse dump (maintainer-supplied, `dumps/qfprom.bin`, base `0x000A0000`).** Real
-ground-truth fuse values, but loading it wholesale over `0x000A0000` crashes the PBL early
-(into the `0x103f80` hang arm): its `0xa6010` (`0x02c2f803`) and `0xa601c` (`0x30001000`,
-bit3 **clear**) disagree with the empirically-tuned reset-contract seeds in `machine.py`
-(`0` and `0x8`). So the fuses are a lead to reconcile against the boot-config model, not a
-drop-in input yet.
+### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
+
+> [!success]
+> The maintainer's fuse dump (`dumps/qfprom.bin`, base `0x000A0000`) now loads as a
+> real input: `pbl_harness.py --qfprom dumps/qfprom.bin --emmc-part dumps/sbl1.mbn:0x8000`
+> boots the PBL through its **full** hardware-init path and jumps to SBL1 at `0x08008010`
+> (15 SHA-256 GO operations), exactly as the seeded baseline does (7 GOs). `machine.py`
+> overlays the dump at `0x000A0000` after the reset contract, so the real fuse words win.
+
+Why it needed work, and what the fix was. The seeded boot-config picked a **short**
+init path; the real fuses (`0xa6010 = 0x02c2f803`, `0xa601c = 0x30001000` with bit3
+**clear**, boot-mode `0xa602c = 0xe1`) select the device's **full** hardware init, which
+brings up a sequence of NoC/CPU bus clocks the simplified path skipped and that the
+harness did not model — so a `wait_for_bit` / `0x11643c` poll timed out and `pbl_hw_init.c`
+logged the fatal `code=0x106 arg=0x78100`. Wholesale-loading the dump therefore crashed
+early (`0x103f80` hang arm) until these were modelled:
+
+- **Six RCGs** the mainline `gcc-msm8953` driver does not list, brought up via the PBL's
+  generic "set CMD_RCGR UPDATE (bit0), poll it clear" routine `0x11643c`, now registered
+  with the clock model so UPDATE self-clears (`cli.py`): `0x26004` system_noc, `0x27000`
+  pcnoc, `0x46000` apss_ahb, `0x38048` apss_axi, `0x32024` bimc_ddr (names from the sibling
+  `gcc-msm8916/8939/8976/ipq6018` drivers), and `0x2d010` (8953-specific, unidentified).
+- **Three self-clearing "apply/busy" bits** the full path sets then polls clear, added to
+  `devices.py` `STUB_AND` (a new "let this bit clear on read" stub, the mirror of
+  `STUB_OR`): APCS `0x0b111050` bit0 and `0x0b1d1050` bit0 (two CPU-cluster frames,
+  `wait_for_bit` lr `0x11697c`/`0x116b20`), and the GCC clock-config register `0x01831018`
+  bit7 (programmed `0x100`→`0x500`→`0xc500`→`0xc580`, lr `0x1167e8`).
+
+The CLK_OFF (bit31) branch polls in the same path pass on their own (the PBL writes the
+enable bit, leaving CLK_OFF clear). With `--qfprom` the `--bootmode`/`--index` reset args
+are overridden by the real fuses. The baseline (no `--qfprom`) is unchanged — it still
+reaches SBL1 with 7 GOs, and the `STUB_AND`/extra-RCG additions do not perturb it.
+
+**Fuse dump** lives at `dumps/qfprom.bin` (gitignored — device-unique, potential
+keys/serials; never committed).
 
 ## Live test candidates
 

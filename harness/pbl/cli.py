@@ -58,6 +58,7 @@ def parse_args(argv=None, description=""):
     g.add_argument("--index", type=int, default=0, choices=range(4), help="value of 0x000a602c[7:6] (default 0)")
     g.add_argument("--bit5-clear", action="store_true", help="take the ldr pc,[0x00210000] path instead of 0x00105910")
     g.add_argument("--warm", action="store_true", help="set 0x01940000 bit0 to exercise the warm-boot cookie path")
+    g.add_argument("--qfprom", type=Path, default=None, metavar="FILE", help="load a QFPROM fuse dump at 0x000A0000 (real device fuses; overrides the boot-config seeds, e.g. dumps/qfprom.bin)")
 
     g = p.add_argument_group("run control")
     g.add_argument("--steps", type=int, default=None,
@@ -97,6 +98,20 @@ def build_models(args):
     # enable-and-wait-for-CLK_OFF-clear at 0x116ef4 / 0x116f1c.
     gcc.add_branch(0x0182602C, "sdcc1 block +0x2c (unlisted)")
     gcc.add_branch(0x0182701C, "sdcc2 block +0x1c (unlisted)")
+    # RCGs the mainline gcc-msm8953 driver does not model (RPM-managed NoC/CPU bus
+    # clocks), but the PBL brings them up in its full hardware-init path -- taken with
+    # the real device fuses (--qfprom): for each it sets CMD_RCGR UPDATE (bit0) and
+    # polls it clear via 0x11643c. Offsets observed at that call site; names from the
+    # sibling gcc-msm8916/8939/8976/ipq6018 drivers (0x2d010 is 8953-specific).
+    for off, n in (
+        (0x26004, "system_noc_bfdcd_clk_src (unlisted)"),
+        (0x27000, "pcnoc_bfdcd_clk_src (unlisted)"),
+        (0x46000, "apss_ahb_clk_src (unlisted)"),
+        (0x38048, "apss_axi_clk_src (unlisted)"),
+        (0x32024, "bimc_ddr_clk_src (unlisted)"),
+        (0x2D010, "gcc rcg 0x2d010 (unlisted, unidentified)"),
+    ):
+        gcc.add_rcg(GCC_BASE + off, n)
     if KERNEL_GCC.exists():
         nb, nr = gcc.load_kernel_driver(KERNEL_GCC)
         log(f"  clocks: {nb} branches, {nr} generators from {KERNEL_GCC.name}")

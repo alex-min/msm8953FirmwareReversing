@@ -43,8 +43,21 @@ def build(rom, args):
         uc.mem_map(int(addr, 0) & ~0xFFF, 0x1000, UC_PROT_ALL)
 
     _reset_contract(uc, args)
+    if getattr(args, "qfprom", None):
+        _load_qfprom(uc, args.qfprom)
     _reset_registers(uc)
     return uc
+
+
+def _load_qfprom(uc, path):
+    """Overlay a real QFPROM fuse dump at 0x000A0000, replacing the guessed
+    boot-config seeds with the device's true fuse values. The dump spans the
+    boot-config words the PBL reads (0xa2090, 0xa601c, 0xa602c, 0xa6010, ...);
+    with real fuses the PBL takes the full hardware-init path, so DeviceModel's
+    STUB_AND covers the extra self-clearing bits that path polls (e.g. 0x0b111050).
+    WARM_COOKIE and BIT5_CLEAR_SLOT live outside 0xA0000-0xA7000 and are untouched."""
+    data = path.read_bytes()
+    uc.mem_write(0x000A0000, data)
 
 
 def _w32(uc, address, value):
