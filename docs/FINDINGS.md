@@ -2192,6 +2192,39 @@ from zero-fill.
 > harness leaves unmodelled on that path. That remains open; the loop's root cause, however,
 > is now exact rather than supposed.
 
+> [!warning]
+> **Corrected (2026-12-27): the hang is UART console output, and it is now fixed.** The device
+> is not a block device — `arg0` carries the descriptor string `/core/buses/uart/1`, and the
+> "handle" (`arg0[8] = 0x78af000`) is the **UART MMIO** register block (`serial@78af000`,
+> `reg = <0x078af000 0x200>` in the MSM8953 DT, BLSP1_UART1), which the harness auto-mapped to
+> zero RAM. So `handle[0xdc]` is not a struct field set by block-device detection — it is the
+> UART's read-only **TX-FIFO-geometry register**, read as `1 << (reg & 0xf)` by `0x08016e96`.
+> The device-open `0x08046108` reads it (0), programs `reg[0x44] = (1<<0)/2 = 0` (TX capacity),
+> and the chunked writer `0x0801703a` (which pushes bytes to the TX data register `+0x100`,
+> bounded by `reg[0x44] - level(reg[0x4c])`) moves 0 bytes, so the drain loop spins. The earlier
+> "block-device detection / `handle[0xdc]` never written" framing was right that nothing writes
+> `+0xdc` (confirmed dynamically: no PC writes a heap `*+0xdc` in the whole boot) — because it is
+> read-only MMIO, not RAM. The fix is a faithful peripheral model, not a modelled block-device
+> probe — see [[UART model: SBL1's console write no longer hangs]].
+
+### UART model: SBL1's console write no longer hangs
+
+~research #sbl1 #uart #harness
+
+`harness/pbl/uart.py` models the BLSP1_UART1 TX path at `0x078af000`: the page is pre-mapped
+(`MMIO_PAGES`) and the read-only registers are seeded so the TX behaves like a real,
+instantly-draining UART — `+0xdc` reports a nonzero FIFO geometry (the documented UARTDM 64-byte
+TX FIFO; `reg[0x44]` then programs to 64; overridable via `PBL_UART_FIFO_CODE`), `+0x4c` reads
+empty, `+0xb4` reads ready. TX bytes are discarded (`PBL_UART_TRACE=1` logs them).
+
+> [!success]
+> With the model the `0x08041f3e` spin executes **0** times, the 15 console writes complete, and
+> SBL1 runs far past the old wall (to `0x08027xxx`) into a large memory-init sequence. The next
+> stop is **not** a firmware wall: that init legitimately touches 256 fresh 4 KB pages (a 1 MB
+> fill at stride 4096), which hits the harness's `--max-map 256` "wild access" safety cap. SBL1
+> runs need the cap raised (`--max-map 0`). `pbl_smoke.py` still reaches the SBL1 entry on both
+> boot paths — no regression.
+
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
 > [!success]
@@ -2590,15 +2623,18 @@ returning misleading success.
       high-privilege consumer (`0x86502b28`, the `TTBR*_EL1`/`TCR`/`SCTLR` context-restore) draws
       only from EL3's own register-bank save; no handler writes caller data to those offsets.
       Cross-call surface closed.
-- [ ] **Workable harness task 1 (blocked on device-layer RE):** model the SBL1 block-device
-      detection that fills `handle[0xdc]`, so the chunked-transfer loop at `0x08041f3e` gets a
-      non-zero max transfer and SBL1 boots through (see the zero-size-loop correction above).
-      Confirmed exhaustively: the field is never written by any store in the image, and the
-      device-open path (`0x8019f3c` open → `0x8019fe4` arg-validate → config `0x8046108`) sets
-      11 other handle fields but never geometry. So the geometry must come from physical-device
-      enumeration (CSD/EXT_CSD) during driver registration, a path not exercised here. Next: find
-      that enumeration and the device state the harness leaves unmodelled. A guessed
-      `handle[0xdc]` is forbidden — this needs the detection reversed.
+- [x] **Workable harness task 1 (the `0x08041f3e` hang) — fixed.** It was UART console output,
+      not block-device geometry: `0x078af000` is BLSP1_UART1 MMIO, zero-backed by the harness, so
+      the TX-FIFO-geometry register `+0xdc` read as 0 (see the correction and
+      [[UART model: SBL1's console write no longer hangs]]). `harness/pbl/uart.py` models the TX
+      path; SBL1 now runs ~530k instructions past the wall, drains 1110 console bytes, and parks
+      at `0x002244dc` (next frontier below). SBL1 runs need `--max-map 0` (its memory init touches
+      >256 pages).
+- [ ] **SBL1 next frontier — the `0x002244dc` RAM wait loop.** With the UART fixed and
+      `--max-map 0`, SBL1 reaches a `b .`-style self-loop at `0x002244dc` in RAM-resident code
+      (which drives SBL1 by calling its helpers, e.g. the return to `0x2244e4` from `0x08041810`).
+      Characterise what the loop polls — likely a flag/hardware event/second-core signal the
+      harness does not provide — and model it or document the dependency.
 - [x] **Workable harness task 2 (done):** exercise handlers *after* EL3 cold-init.
       `tz_lift.py --audit-dispatch-warm` runs cold-init to the S-EL1 handoff before each
       handler; result matches the cold sweep and still shows no write through a caller

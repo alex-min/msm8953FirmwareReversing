@@ -138,6 +138,18 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   tracks the total length). QFPROM fuses are **not** needed — `0x79xxx` near `0x113774` is a
   generic register-array writer (`0x113740`), not a secure-boot gate. See FINDINGS
   "PBL authenticates SBL1 and jumps to it".
+- BLSP1_UART1 is modelled (`pbl/uart.py`): the register block is at `0x078af000`
+  (`serial@78af000` in the MSM8953 DT). SBL1 writes its boot console here; the device-open
+  `0x08046108` reads the read-only TX-FIFO-geometry register `+0xdc` as `1<<(reg&0xf)` and
+  programs the TX capacity `+0x44 = (1<<(reg&0xf))/2`, which the chunked writer `0x0801703a`
+  (bytes to `+0x100`, bounded by `+0x44 - level(+0x4c)`) uses. Zero-backed MMIO made that 0 and
+  the drain loop at `0x08041f3e` spun forever (**this is the old "SBL1 zero-size transfer" hang,
+  previously mis-read as eMMC geometry**). The model pre-maps the page and seeds `+0xdc` (nonzero
+  FIFO code, `PBL_UART_FIFO_CODE`), `+0x4c`=0 (empty), `+0xb4`=1 (ready); TX bytes are discarded
+  (`PBL_UART_TRACE=1` to log). SBL1 then runs ~530k instructions on, draining ~1110 console
+  bytes, and parks at a RAM wait loop `0x002244dc`. **SBL1 runs need `--max-map 0`** — its memory
+  init legitimately touches >256 pages, past the default "wild access" cap. See FINDINGS
+  "UART model: SBL1's console write no longer hangs".
 - `ctx+0x38` is the PBL's **MMU-active guard**, not a fatal flag: set by `0x1107c0`
   after MMU enable, cleared by `0x110840` after disable, read at `0x1105b0` to skip
   re-enabling. It does not trigger hangs — in the `0x103e8c` crash arm it only adds a
