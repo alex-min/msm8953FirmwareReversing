@@ -2,7 +2,7 @@
 
 import struct
 
-from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ
+from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL
 from unicorn.arm_const import UC_ARM_REG_CPSR, UC_ARM_REG_PC
 
 from .address_map import (
@@ -28,9 +28,11 @@ def build(rom, args):
     reset-time state described by docs/pbl_emulation_plan.md."""
     uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
 
-    # ROM at both 0x0 (reset vector fetch) and 0x00100000 (VBAR).
+    # ROM at both 0x0 (reset vector fetch) and 0x00100000 (VBAR). Writable only
+    # so stores into it do not fault -- RomGuard puts the bytes straight back,
+    # because the BootROM ignores writes (see pbl/rom.py).
     for base in (ROM_ALIAS, ROM_BASE):
-        uc.mem_map(base, ROM_SIZE, UC_PROT_READ | UC_PROT_EXEC)
+        uc.mem_map(base, ROM_SIZE, UC_PROT_ALL)
         uc.mem_write(base, rom)
 
     uc.mem_map(SRAM_BASE, SRAM_SIZE, UC_PROT_ALL)

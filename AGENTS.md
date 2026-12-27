@@ -64,7 +64,7 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   cross-check: literal pool is `addr + 8 + disp` in ARM mode.
 - Raw images now live in `dumps/` (moved from the repo root); the harness lives in
   `harness/pbl/` (one job per module: `address_map`, `image`, `machine`, `devices`,
-  `run`, `report`, `cli`), run via the thin launcher
+  `clocks`, `sdc`, `model`, `run`, `report`, `output`, `cli`), run via the thin launcher
   `.venv/bin/python harness/pbl_harness.py --steps N`
   (deps declared in `pyproject.toml`). The Ghidra project holds its own imported copy of
   `tz.mbn`, so re-opening `FWRE.gpr` should not need the original path — a re-import
@@ -90,6 +90,15 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   to GCC base 0x01800000). `wait_for_bit` at `0x117310` returns 1 when the bit is
   **clear** — the PBL waits for `CLK_OFF` to clear and `UPDATE` to self-clear.
   Use `../linux` (MSM8953 kernel tree) as the reference for any peripheral.
+- eMMC is modelled, not stubbed (`pbl/sdc.py`): the SDC register table the PBL uses is at
+  `0x10d29c` (SDCC1 `0x07824000`, SDCC2 `0x07864000`), status `0x40`=response,
+  `0x200000`=RX-FIFO-half-full (data is read 32 bytes at a time from `+0x400`),
+  `0x800000`=card-busy (R1b wait), `0x018007FF`=idle, clock `+0x00` bit7 self-clears.
+  `PBL_SDC_TRACE=1` logs every register write. The PBL boots the partition whose type GUID
+  is the literal at `0x10d314`, validates **both** GPT headers (primary at LBA 1 and the
+  backup at the last LBA — a one-header disk is rejected), and takes the device size from
+  `EXT_CSD[215:212]` (`0x104c3c`); an all-zero `EXT_CSD` makes size 0 and the flow dies.
+  `--emmc IMG` / `--emmc-part FILE:LBA` feed it images.
 - `ctx+0x38 == 1` is the PBL's **fatal flag**, not a gate to reach: the next
   `0x103e8c(file, code, arg, line)` call then wipes RAM and hangs at `0x100258`
   (crash dump). The PBL has **no UART** — `0x103e8c` writes a 5-entry RAM event

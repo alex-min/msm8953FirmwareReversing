@@ -11,18 +11,26 @@ from .machine import build
 from .output import log
 from .run import NEVER, Instrumentation, RunState
 from .clocks import ClockController
+from .plls import AlphaPlls
+from .sdc import SdcController, EmmcImage
 from .devices import DeviceModel
+from .dwc3 import Dwc3
+from .rom import RomGuard
+from .usbip import HostBridge, UsbipServer
 
 REPO = Path(__file__).resolve().parent.parent.parent
 DUMP = REPO / "dumps" / "msm8953.bootrom.bin"
 # Board driver used to name the clock registers; optional.
 KERNEL_GCC = REPO.parent / "linux" / "drivers" / "clk" / "qcom" / "gcc-msm8953.c"
 GCC_BASE = 0x01800000
+# Partition type GUID the PBL boots from (literal at 0x10d314).
+XBL_TYPE_GUID = bytes.fromhex("2cbaa0deddcb0548b4f9f428251c3e98")
 
 USAGE = """\
     .venv/bin/python harness/pbl_harness.py
     .venv/bin/python harness/pbl_harness.py --bootmode 2 --steps 500000
     .venv/bin/python harness/pbl_harness.py --bit5-clear   # the ldr pc,[0x210000] path
+    .venv/bin/python harness/pbl_harness.py --emmc-part dumps/sbl1.mbn:0x8000
 """
 
 
@@ -39,6 +47,10 @@ def parse_args(argv=None, description=""):
 
     p.add_argument("--dump", type=Path, default=DUMP, help="BootROM dump to run")
 
+    g = p.add_argument_group("storage")
+    g.add_argument("--emmc", type=Path, metavar="IMG", help="raw eMMC image for the user area (default: a synthesised GPT with empty content)")
+    g.add_argument("--emmc-part", action="append", default=[], metavar="FILE:LBA", help="place FILE at LBA on the emmc (repeatable), e.g. dumps/sbl1.mbn:0x8000")
+
     g = p.add_argument_group("reset configuration")
     g.add_argument("--bootmode", type=int, default=2, choices=range(8), help="value of 0x000a602c[3:1] (default 2)")
     g.add_argument("--index", type=int, default=0, choices=range(4), help="value of 0x000a602c[7:6] (default 0)")
@@ -46,7 +58,10 @@ def parse_args(argv=None, description=""):
     g.add_argument("--warm", action="store_true", help="set 0x01940000 bit0 to exercise the warm-boot cookie path")
 
     g = p.add_argument_group("run control")
-    g.add_argument("--steps", type=int, default=200_000, help="instruction budget")
+    g.add_argument("--steps", type=int, default=None,
+                   help="instruction budget (default 200000; 500000000 with --usbip)")
+    g.add_argument("--usbip", type=int, nargs="?", const=3240, default=None, metavar="PORT",
+                   help="export the emulated dwc3 device over USB/IP on TCP PORT (default 3240)")
     g.add_argument("--max-map", type=int, default=256, metavar="N", help="stop after N auto-mapped pages (0 = unlimited)")
     g.add_argument("--map-page", action="append", default=[], metavar="ADDR", help="extra page to pre-map (repeatable)")
 
@@ -60,6 +75,11 @@ def parse_args(argv=None, description=""):
     g.add_argument("--full-trace", action="store_true", help="disassemble every executed instruction")
     addr_list("--break", "ADDR", "log registers when execution reaches ADDR", dest="breakp")
     addr_list("--watch", "ADDR", "log every write to ADDR with the PC")
+    p.add_argument(
+        "--watch-off",
+        metavar="OFFSET",
+        help="log every RAM write whose page offset matches (e.g. b0 for a +0xb0 flag)",
+    )
     addr_list("--peek", "ADDR:LEN", "dump LEN bytes at ADDR after the run, e.g. 0x00200000:0x460")
     g.add_argument("--no-pbl-log", action="store_true", help="do not tap the PBL event-log writer at 0x103e8c")
     g.add_argument("--quiet-log", action="store_true", help="no live PBL-LOG lines (the summary still prints)")
@@ -69,7 +89,7 @@ def parse_args(argv=None, description=""):
 
 
 def build_models(args):
-    models = [DeviceModel()]
+    models = [DeviceModel(), RomGuard(), Dwc3()]
     gcc = ClockController(GCC_BASE, "gcc")
     # Branches the kernel driver does not list; evidence is the PBL's own
     # enable-and-wait-for-CLK_OFF-clear at 0x116ef4 / 0x116f1c.
@@ -86,7 +106,19 @@ def build_models(args):
                        (0x43018, "gcc_sdcc2_apps_clk"), (0x4301C, "gcc_sdcc2_ahb_clk")):
             gcc.add_branch(GCC_BASE + off, n)
         log(f"  clocks: built-in minimum table ({KERNEL_GCC} not found)")
-    return models + [gcc]
+    # GPLL0 must read back locked, or FUN_00116c00 times out, FUN_00117104
+    # returns 0 and pbl_sahara.c logs 0xde before the USB stack is entered.
+    pll = AlphaPlls(GCC_BASE)
+    if KERNEL_GCC.exists():
+        log(f"  plls: {pll.load_kernel_driver(KERNEL_GCC)} alpha PLLs from {KERNEL_GCC.name}")
+    else:
+        pll.add(GCC_BASE + 0x21000, "gpll0", GCC_BASE + 0x45000, 1 << 0)
+        log("  plls: built-in gpll0 (enable 0x01845000 bit0)")
+    # eMMC on SDC1 (the boot path), an empty-but-alive card on SDC2 so the
+    # second controller probe finishes quickly instead of timing out.
+    image = EmmcImage(args.emmc, type_guid=XBL_TYPE_GUID, parts=[p.rsplit(":", 1) for p in args.emmc_part])
+    empty = EmmcImage(None, type_guid=None)
+    return models + [gcc, pll, SdcController(0x07824000, "sdc1", image), SdcController(0x07864000, "sdc2", empty)]
 
 
 def main(argv=None):
@@ -96,6 +128,15 @@ def main(argv=None):
     uc = build(rom, args)
     state = RunState()
     models = build_models(args)
+    if args.usbip is not None:
+        # Export the dwc3 model to a real USB host over USB/IP: the client is
+        # vhci-hcd on the laptop (`usbip attach -r <host> -b 1-1`).
+        dwc3 = next(m for m in models if isinstance(m, Dwc3))
+        bridge = HostBridge()
+        dwc3.host = bridge
+        UsbipServer(bridge, port=args.usbip).start()
+    if args.steps is None:
+        args.steps = 500_000_000 if args.usbip is not None else 200_000
     inst = Instrumentation(args, state, models)
     inst.install(uc)
 
@@ -112,7 +153,7 @@ def main(argv=None):
     try:
         uc.emu_start(ROM_ALIAS, NEVER, count=args.steps)
     except Exception as exc:
-        state.stop = f"emu stopped: {exc}"
+        state.stop = f"emu stopped: {exc}" + (f" at {exc.args[1]:#010x} (size {exc.args[2]})" if len(exc.args) > 2 else "")
     if state.stop is None and state.n >= args.steps:
         state.stop = f"instruction budget {args.steps} exhausted"
 

@@ -33,7 +33,9 @@ from unicorn.arm_const import (
 from .address_map import (
     HANG_LOOPS,
     MILESTONES,
+    RAM_BASE,
     RAM_EVENT_LOG_FN,
+    RAM_SIZE,
     ROM_ALIAS,
     ROM_BASE,
     ROM_SIZE,
@@ -45,6 +47,14 @@ from .output import cstr, log
 # `until` must differ from the entry PC or Unicorn returns at once. It never
 # matches anyway: PC is 32-bit, so the budget comes solely from count=.
 NEVER = 0xFFFFFFFFFFFFFFFF
+
+
+def _page_offset(spec):
+    """`b0`, `0xb0` and `176` all mean the same page offset."""
+    try:
+        return int(spec, 0) & 0xFFF
+    except ValueError:
+        return int(spec, 16) & 0xFFF
 
 # Registers shown by --trace-range and --break, in output order.
 TRACE_REGS = (
@@ -106,7 +116,12 @@ class Instrumentation:
         # Address sets for the optional diagnostic hooks.
         self.flush_tb_addrs = {int(a, 0) for a in args.flush_tb}
         self.watch_addrs = {int(a, 0) for a in args.watch}
+        # Offset-only watch: catch every write whose page offset matches, for
+        # flags whose owning object is not known statically (e.g. ctx+0xb0).
+        self.watch_off = _page_offset(args.watch_off) if args.watch_off else None
         self.break_addrs = {int(a, 0) for a in args.breakp}
+        self.watch_hits = 0
+        self.watch_limit = 200
 
     @staticmethod
     def _parse_trace_range(spec):
@@ -130,7 +145,7 @@ class Instrumentation:
             uc.hook_add(UC_HOOK_CODE, self.on_pbl_log, begin=RAM_EVENT_LOG_FN, end=RAM_EVENT_LOG_FN)
         if self.flush_tb_addrs:
             uc.hook_add(UC_HOOK_CODE, self.on_flush_tb)
-        if self.watch_addrs:
+        if self.watch_addrs or self.watch_off is not None:
             uc.hook_add(UC_HOOK_MEM_WRITE, self.on_watch_write)
         if self.break_addrs:
             uc.hook_add(UC_HOOK_CODE, self.on_break)
@@ -206,8 +221,18 @@ class Instrumentation:
             uc.ctl_flush_tb()
 
     def on_watch_write(self, uc, access, address, size, value, _user):
-        if address in self.watch_addrs:
-            log(f"  [{self.state.n:>7}] WRITE {address:#010x} <= {value:#010x} (size {size}) at pc {uc.reg_read(UC_ARM_REG_PC):#010x}")
+        hit = address in self.watch_addrs
+        if not hit and self.watch_off is not None:
+            # Page-offset match, RAM only: peripheral writes share offsets.
+            hit = RAM_BASE <= address < RAM_BASE + RAM_SIZE and (address & 0xFFF) == self.watch_off
+        if not hit:
+            return
+        self.watch_hits += 1
+        if self.watch_hits > self.watch_limit:
+            if self.watch_hits == self.watch_limit + 1:
+                log(f"  [{self.state.n:>7}] watch hits over {self.watch_limit}, silenced")
+            return
+        log(f"  [{self.state.n:>7}] WRITE {address:#010x} <= {value:#010x} (size {size}) at pc {uc.reg_read(UC_ARM_REG_PC):#010x}")
 
     def on_break(self, uc, address, size, _user):
         if address in self.break_addrs:

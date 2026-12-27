@@ -22,6 +22,10 @@ MMIO_PAGES = {
     0x01100000: 0x10000,  # 0x0110b000
     0x0193D000: 0x3000,  # 0x0193d000 + 0x100 (stops at 0x01940000)
     0x01940000: 0x1000,  # warm-boot cookie
+    # dwc3 device controller the PBL brings up for Sahara: GCTL 0xc110,
+    # GSNPSID 0xc120, GEVNTADR/SIZ/COUNT 0xc400, DCFG/DCTL/DSTS 0xc700,
+    # DEPCMDPAR*/DEPCMD 0xc800.  Pre-mapped so pbl/dwc3.py can seed DSTS.
+    0x0700C000: 0x1000,
     # PBL buffer arena. ctx+0x0c/+0x10 advertise 0x08005000..0x080fffff and the
     # 0x10f068 routine zero-fills all of it byte-by-byte (~0.5 M instructions);
     # small structs also live just below (0x08002ff0, copied from 0x1002a8).

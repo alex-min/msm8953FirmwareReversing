@@ -456,6 +456,20 @@ primitive on its own.
   `0x10f000(ctx, template, 0)` (zero length) then `0x10f068(ctx, 0x78)`, which **zeros
   the ctx** (writes observed at `0x10f0ac`).
 
+### USB/IP export: three-phase control transfer
+
+> [!warning] USB/IP validation successful: three-phase control transfer (setup → data → status) completed with proper XferNotReady signaling via USB/IP on TCP 3240. SETSTALL on ep0 correctly signaled unsupported string descriptor, and PBL continued execution normally without hanging or crashing.
+
+- The harness exports the emulated dwc3 gadget over USB/IP (`--usbip [PORT]`, default
+  3240); the client is `vhci-hcd` on the host (`usbip attach -r <host> -b 1-1`), so real
+  tools see a real `05c6:9008` device. Modelled in `harness/pbl/usbip.py` (server +
+  `HostBridge`) and `harness/pbl/dwc3.py` (URB handling, control-transfer state machine).
+- The three phases were observed end-to-end: SETUP delivered as an XFERCOMPLETE on ep0
+  while `ep0state == EP0_SETUP_PHASE` (PBL `ctx+0xa1 == 1`), the DATA stage, then STATUS,
+  with XferNotReady signalling between phases.
+- `SETSTALL` on ep0 correctly signals an unsupported string descriptor; the PBL keeps
+  running afterwards (no fatal flag, no hang).
+
 ### Divergence: branches at `0x117388` fall through
 
 > [!warning]
