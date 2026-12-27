@@ -47,8 +47,12 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
 
 - `dumps/*.mbn` (`sbl1.mbn`, `tz.mbn`, `emmc_appsboot.mbn`) — OEM-copyrighted firmware,
   gitignored (the `*.mbn` pattern matches at any depth).
-- `dumps/*.bin` (`msm8953.bootrom.bin` = PBL/BootROM dump, load base `0x00100000`) — same
-  policy, gitignored.
+- `dumps/*.bin` (`msm8953.bootrom.bin` = PBL/BootROM dump, load base `0x00100000`;
+  `qfprom.bin` = QFPROM fuse dump, 28671 bytes, base `0x000A0000` — device-unique fuse
+  data, potential keys/serials) — same policy, gitignored. The fuse dump is real
+  ground-truth config; note that loading it wholesale over `0x000A0000` crashes the PBL
+  early (its `0xa6010`/`0xa601c` values disagree with the empirically-tuned reset-contract
+  seeds in `machine.py`), so it is a lead to reconcile, not a drop-in.
 - `FWRE.gpr` / `FWRE.rep/` — Ghidra project for `tz.mbn`, gitignored via `FWRE.*`.
 - `.delta/` — agent worktree/clone staging, excluded only by local `.git/info/exclude`
   (not the committed `.gitignore`). Check `git status` before committing.

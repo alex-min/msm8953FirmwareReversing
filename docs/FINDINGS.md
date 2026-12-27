@@ -2093,10 +2093,61 @@ GO-then-feed order and cross-GO chaining were correct) → clean jump to `0x0800
 > open question of whether a fuse gates enforcement.
 
 After the jump, execution runs into SBL1's own code and settles in a 3-instruction
-poll at `0x080181ea` (an SBL1-era peripheral the PBL harness does not model) — expected
-and outside the PBL's scope. `0x0073a000` is shared with early init (which reads +0x104
+poll at `0x080181ea` (an SBL1-era peripheral the PBL harness does not model) — see the
+next section. `0x0073a000` is shared with early init (which reads +0x104
 and +0x310+ before any crypto); the model touches only the specific crypto registers,
 so early init is unaffected.
+
+### SBL1 boots through early bring-up into eMMC image loading (2026-12-27)
+
+> [!note]
+> Continuing past the PBL→SBL1 jump, SBL1 now runs its own early bring-up and reaches
+> the point where it reads boot images from eMMC. This needed three small, faithful
+> device additions; it does **not** yet reach the AArch64 handoff to TZ.
+
+What SBL1 does after entry (`0x08008010`), and what each wall needed:
+
+1. **0xe1000 command/response mailbox** (sbl1 `0x080181e0` / `0x08018196`). SBL1 waits
+   for a status-ready bit (`+0x140` bit25; `+0x004` bit0 = RX-ready), sends a command
+   (`0xdddd` to `+0x100`, `2` to `+0x104`) and reads a 4-byte reply from `+0x000`. The
+   peer is a co-processor/mailbox with no CPU-side model; a *ready, no-error, zero-reply*
+   stub (`devices.py` `STUB_OR` `0x000E1140`/`0x000E1004`) lets SBL1 proceed. 0x000e0000
+   is the crypto/PRNG region (`rng@e3000` in `../linux/.../msm8953.dtsi`).
+2. **Clocks/UART/SDCC** — SBL1 drives the real GCC/PLL branches (UART1, crypto, GPLL0,
+   SDCC1/2) through the existing clock model, then sends SDC commands. SBL1 **has a UART**
+   (unlike the PBL).
+3. **Free-running timer at 0x0b021000** (`timer.py`). SBL1's µs delays busy-wait on a
+   monotonic counter read directly from `0x0b021000` (loop at `0x0802738e`; the delay
+   converts µs→ticks with freq `0x4b00` = 19200 ticks/ms = 19.2 MHz). Nothing advanced it,
+   so every delay spun forever. The model advances the counter with guest execution. The
+   PBL's own timer frame was `0x0b120000`; this is a different frame.
+
+With those, SBL1 reads the GPT and begins loading images — observed SDC CMD17/18 reads
+at LBAs `0x8000`/`0x8008`/`0x8018` (its own partition) and `0x8295`/`0x82f3`/`0x8302`
+(**other partitions**). Many of SBL1's device polls are bounded "retry N times then
+continue" loops (e.g. the 20-retry status poll at sbl1 `0x08026f40` → `0x08019f4c`, which
+reads a handle's bit8), so letting their timeouts expire does not wedge the boot.
+
+> [!caution]
+> **Next wall is eMMC content, not code.** The harness's `EmmcImage` synthesises a GPT
+> with a single boot partition holding `sbl1.mbn`; SBL1 wants the *other* images (tz, rpm,
+> devcfg, …) from their own partitions, which are empty here. Reaching the SBL1→TZ handoff
+> needs a multi-partition eMMC carrying at least `tz.mbn` at the LBA its GPT entry
+> advertises. `tz.mbn` is available locally; the others may not be.
+
+> [!danger]
+> **The ARM32 harness can never *execute* TZ.** SBL1 switches to AArch64 EL3 to enter TZ,
+> and Unicorn cannot run AArch64 EL3 (settled in [[EL3 emulation strategy for MSM8953]]).
+> So the most this harness can show is SBL1 **authenticating** `tz.mbn` (same crypto
+> engine, already modelled) and reaching the handoff; TZ itself executes only in the
+> separate `tz_lift` AArch64 track, which a bridge would start from the handoff state.
+
+**Fuse dump (maintainer-supplied, `dumps/qfprom.bin`, base `0x000A0000`).** Real
+ground-truth fuse values, but loading it wholesale over `0x000A0000` crashes the PBL early
+(into the `0x103f80` hang arm): its `0xa6010` (`0x02c2f803`) and `0xa601c` (`0x30001000`,
+bit3 **clear**) disagree with the empirically-tuned reset-contract seeds in `machine.py`
+(`0` and `0x8`). So the fuses are a lead to reconcile against the boot-config model, not a
+drop-in input yet.
 
 ## Live test candidates
 
