@@ -2365,14 +2365,39 @@ caller words into it at `+0/+8/+0x10/+0x18` with a type tag `+0x208=5`. So calle
 data persists at a fixed per-core address across calls.
 
 > [!caution]
-> **This is the cross-call surface worth the next look — recorded as a lead, not a finding.**
+> **This was the cross-call surface worth the next look — recorded as a lead, not a finding.**
 > A "stage then commit" SMC pattern is only dangerous if a *later* handler reads one of the
 > staged words from `0x8650d700+cpu*0x210` and uses it as a pointer/length/index without
-> re-validating. The direct-deref audit (above) found no handler that does so in a single call,
-> but the deferred consumer has not been traced. Next step: find the handlers that *read*
-> (rather than write) the per-core buffer — the consumer keyed on the `+0x208` type tag — and
-> check whether the staged caller words reach a dereference unchecked. No claim of a primitive
-> until that is done.
+> re-validating. The direct-deref audit (above) found no handler that does so in a single call;
+> the deferred consumer is now traced below.
+
+**Consumer trace — the deferred surface is benign.** A whole-segment scan of every `bl
+0x86502c2c` site (36 of them) separates the *stagers* (store `[x20+…]` caller data into the
+buffer) from the *consumers* (read `[buf+off]` back out). Every consumer found either returns a
+staged word straight to the caller or branches on the `+0x208` type tag:
+
+- `0x865022f4` reads the tag `[buf+0x208]`, sets `w13 = (tag==1)`, and writes that **boolean**
+  back to `[x20]`. A query, nothing dereferenced.
+- `0x86502340`/`0x8650234c` read `[buf+0x1c0]` (a word staged from caller `[x20+8]` by
+  `0x86502628`) and store it to `[x20]` — a **read-back** of the caller's own value.
+- The large copiers (`0x86502424`, `0x86502594`) move caller words into fixed buffer fields
+  (`+0xf8`, `+0x100`, `+0x1f8`) or run the already-bounded `0x86507200`/`0x86501a40` helpers.
+
+None of them takes a staged caller **value** and dereferences it as an address.
+
+> [!tip]
+> **The one high-privilege consumer draws only from EL3's own saved context — not from caller
+> data.** `0x86502b28` is a CPU context-restore: it reads `[obj+0x118]`→`DACR32_EL2`,
+> `[obj+0x130/0x138]`→`TTBR1_EL1`/`TTBR0_EL1`, `[obj+0x140]`→`TCR_EL1`, `[obj+0x160]`→
+> `SCTLR_EL1`, `[obj+0x1b0]`→`ACTLR_EL1`. Those offsets are *within* the `0x210` object, so a
+> caller-staged page-table base would be a full S-EL1 MMU hijack — **if** caller data could
+> reach them. It cannot: a scan of every writer of offsets `0x118/0x130/0x138/0x140/0x160` in
+> the EL3 monitor segment finds only the register-bank context-**save** (`str q3..q30` at
+> `0x86500fc0`–`0x8650102c`), i.e. EL3 saving genuine CPU/FP state across a world switch. **No
+> handler writes `[x20]`-derived (caller) data to any of those offsets.** The staging buffer's
+> caller-writable fields (`+0..+0x20`, `+0xf8`, `+0x100`, `+0x1c0`, `+0x208`) are disjoint from
+> the context-restore source fields (`+0x118..+0x1e0`). The TTBR restore is the standard EL3
+> world-switch path, not a caller-controlled primitive. Cross-call surface closed — no primitive.
 
 > [!tip]
 > **`0x0b` lead resolved — fixed length, and gated.** Static read of the handler
@@ -2542,13 +2567,15 @@ returning misleading success.
       writing through it; `0x0b`'s copy is a fixed `0x210` behind a gate. The flagged handlers
       were then read statically (see "Static follow-up on the flagged handlers"): all bounded
       or benign (`0x86505000` clamps to `min(len,cap)`; `0x21`/`0x2a` store caller values into
-      TZ objects; `0x2a`'s indirect call is through a TZ global). The one narrow leftover is
-      what the deferred-stored caller values in `0x21`/`0x2a` are used for on a later call.
-- [ ] **Promising TZ lead — the per-core SMC staging buffer.** Handlers `0x21`/`0x0b`/`0x2a`
-      persist caller-supplied data into `0x8650d700 + cpu*0x210` (see "Static follow-up on the
-      flagged handlers"). Trace the handler(s) that *read* this buffer (the consumer keyed on
-      the `+0x208` type tag) and check whether a staged caller word reaches a dereference
-      unvalidated. This is the one cross-call surface the direct-deref audit cannot settle.
+      TZ objects; `0x2a`'s indirect call is through a TZ global). The deferred use of those
+      stored values is now traced too (see the per-core staging-buffer item below): benign.
+- [x] **TZ lead resolved (benign) — the per-core SMC staging buffer.** Handlers `0x21`/`0x0b`/
+      `0x2a` persist caller data into `0x8650d700 + cpu*0x210`; the consumer trace (see "Static
+      follow-up on the flagged handlers") shows every reader either returns a staged word to the
+      caller or branches on the `+0x208` tag — none dereferences a staged value. The one
+      high-privilege consumer (`0x86502b28`, the `TTBR*_EL1`/`TCR`/`SCTLR` context-restore) draws
+      only from EL3's own register-bank save; no handler writes caller data to those offsets.
+      Cross-call surface closed.
 - [ ] **Workable harness task 1 (blocked on device-layer RE):** model the SBL1 block-device
       detection that fills `handle[0xdc]`, so the chunked-transfer loop at `0x08041f3e` gets a
       non-zero max transfer and SBL1 boots through (see the zero-size-loop correction above).
