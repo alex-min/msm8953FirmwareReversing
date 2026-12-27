@@ -251,6 +251,20 @@ the lift confirms TZ reads them during cold init.
 > the path. The faithful next step is a thin APCC/APCS model (the hard-stop register
 > at `0x0b1c0858` first), reusable by both the lift and a QEMU-system machine.
 
+### Dispatcher exercise: x20 (and x28) are caller-controlled
+
+`tz_lift.py --dispatch <idx>` jumps straight to the `x20` dispatcher
+(`0x86501c20`) with `x20` pointing at a sentinel buffer, and logs every access to
+it. For dispatch indices `0x19`/`0x1d`/`0x21` it reproduces, **in execution**, the
+exact `[x20+N]` offsets the static `x20` audit recorded (e.g. `0x21` →
+`+0x20,+0x18,+0x10,+0x8,+0x40`). That confirms TZ dereferences the caller-supplied
+`x20` at the documented offsets — FINDINGS Live Test #1, answered without a device.
+
+The dispatch selector itself is also lower-EL-controlled: the index register `w28`
+is the caller's `x28`, spilled by the entry stub (`0x86504448 stp x28,x29,[sp,#0xe0]`)
+and restored on the dispatch/return paths (`0x86501488`/`0x86501404 ldp x28,x29,
+[sp,#0xe0]`) — the same frame-slot round-trip as `x20`.
+
 ## The SBL1 → TZ handoff contract
 
 > [!summary]
