@@ -2042,6 +2042,62 @@ Two eliminations already done:
   any fuse read currently returns zeros. Caveat: a `movw`/`movt`-encoded base would not
   appear as a dword literal.
 
+### PBL authenticates SBL1 and jumps to it (2026-12-27)
+
+> [!success]
+> With the crypto engine modelled, the harness now runs the **real** SBL1
+> authentication to success: the PBL verifies the signed-image hash and jumps to the
+> SBL1 entry `0x08008010` instead of dropping to Sahara. Run it with
+> `.venv/bin/python harness/pbl_harness.py --dump msm8953.bootrom.bin
+> --emmc-part dumps/sbl1.mbn:0x8000` — the trace reports
+> `FIRST EXEC IN ROM TAIL at 0x08008010` and `crypto: SHA-256 served 7 GO operations`,
+> with no `pbl_auth.c` code `0x97` and no `0x105fb8` Sahara entry.
+
+The blocker was the hash path, not the fuses. `pbl_auth.c` logs code `0x97`
+(`0x103490`) because `verify` (`0x10a5c0`) → sig-verify (`0x10a934`) → hash
+(`0x10b3d0`) → crypto-init (`0x100f40`) reads `CRYPTO_VERSION` (`[0x0073a000] >> 24`)
+as 0 and fails its `major == 5` check, so the hash never runs and the final memcmp
+(`0x10aaf0`, 32 bytes, computed vs. the image's stored SHA-256) never passes.
+
+The crypto engine (`harness/pbl/crypto.py`, register block `0x0073a000`, Qualcomm
+"qce v5" layout per `../linux/drivers/crypto/qce/regs-v5.h`) is a faithful SHA-256
+model, driven exactly as the ROM drives the hardware:
+
+- `CRYPTO_VERSION` (+0x000) reports major 5.
+- Per segment the driver writes `AUTH_IV0..7` (+0x310, the running state as
+  **big-endian** words), `AUTH_SEG_CFG` (+0x300: `AUTH_ALG=SHA`, `AUTH_SIZE=SHA256`,
+  `AUTH_LAST`=bit16), `AUTH_SEG_SIZE` (+0x304), then `GOPROC` (+0x120). **GO comes
+  first; the segment's bytes are streamed afterwards** word-by-word through the FIFO at
+  `CRYPTO_DATA_IN` (+0x010), the feed loop (`0x100488`) polling `CRYPTO_STATUS`
+  (+0x100) bit 2 for space. Observed sequence for the first hash: GO (seg `0x40`, IV =
+  SHA-256 constants) → 16 words → GO (seg `0x100`, IV = chained state `0x7b79786f...`) →
+  64 words → GO (seg `0x14`, cfg `0x10201` = `AUTH_LAST`) → tail + padding.
+- The model compresses each segment into the IV registers, **chains the state across
+  GOs**, and appends the SHA-256 length padding on `AUTH_LAST`. `AUTH_BYTECNT` (+0x390)
+  stays 0, so the total length for the padding is tracked in the model.
+- `CRYPTO_STATUS` reports `0x3C06`: bit0 error clear, bit1 op-done (`0x100508`), bit2
+  FIFO-ready (`0x100488`), bits 13:10 GO-done (`0x10060c`) — every crypto poll clears.
+
+The digest the driver reads back then equals the image's stored hash and the memcmp
+passes. Confirmed by the error-code progression as the model was built: `0xa0006`
+(crypto-init `major != 5`) → `0xa0104` (hash computed but mismatched, before the
+GO-then-feed order and cross-GO chaining were correct) → clean jump to `0x08008010`.
+
+> [!note]
+> **QFPROM fuses were not needed.** The task framed two missing devices (fuses + crypto
+> engine); the crypto engine alone makes authentication succeed. The `0x79xxx` reads
+> near `0x113774` go through `0x113740`, which is a **generic register-array writer**
+> (byte-copy helper, codes `0xa5/0xa6/0xa7` via `0x114910`), not a secure-boot-disable
+> gate — so secure boot is enforced unconditionally here, and the harness reaches SBL1
+> by producing a correct hash, not by skipping the check. This retires the earlier
+> open question of whether a fuse gates enforcement.
+
+After the jump, execution runs into SBL1's own code and settles in a 3-instruction
+poll at `0x080181ea` (an SBL1-era peripheral the PBL harness does not model) — expected
+and outside the PBL's scope. `0x0073a000` is shared with early init (which reads +0x104
+and +0x310+ before any crypto); the model touches only the specific crypto registers,
+so early init is unaffected.
+
 ## Live test candidates
 
 > [!info]

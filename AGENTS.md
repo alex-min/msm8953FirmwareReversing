@@ -74,8 +74,8 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   cross-check: literal pool is `addr + 8 + disp` in ARM mode.
 - Raw images now live in `dumps/` (moved from the repo root); the harness lives in
   `harness/pbl/` (one job per module: `address_map`, `image`, `machine`, `devices`,
-  `clocks`, `sdc`, `model`, `run`, `report`, `output`, `cli`), run via the thin launcher
-  `.venv/bin/python harness/pbl_harness.py --steps N`
+  `clocks`, `sdc`, `crypto`, `model`, `run`, `report`, `output`, `cli`), run via the
+  thin launcher `.venv/bin/python harness/pbl_harness.py --steps N`
   (deps declared in `pyproject.toml`). The Ghidra project holds its own imported copy of
   `tz.mbn`, so re-opening `FWRE.gpr` should not need the original path — a re-import
   would use `dumps/tz.mbn`.
@@ -109,6 +109,19 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   backup at the last LBA — a one-header disk is rejected), and takes the device size from
   `EXT_CSD[215:212]` (`0x104c3c`); an all-zero `EXT_CSD` makes size 0 and the flow dies.
   `--emmc IMG` / `--emmc-part FILE:LBA` feed it images.
+- The crypto engine is modelled, not stubbed (`pbl/crypto.py`): the CE register block is
+  at `0x0073a000` (Qualcomm "qce v5", offsets per `../linux/drivers/crypto/qce/regs-v5.h`).
+  It is a faithful SHA-256 engine so the PBL's SBL1 authentication actually passes and the
+  PBL jumps to the SBL1 entry `0x08008010` instead of dropping to Sahara. `CRYPTO_VERSION`
+  (+0x000) must report major 5 (top byte); the driver writes `AUTH_IV0..7` (+0x310, running
+  state, **big-endian** words), `AUTH_SEG_CFG` (+0x300, `AUTH_LAST`=bit16), `AUTH_SEG_SIZE`
+  (+0x304), `GOPROC` (+0x120) **first**, then streams the segment's bytes word-by-word
+  through the FIFO at `CRYPTO_DATA_IN` (+0x010); `CRYPTO_STATUS` (+0x100) must read `0x3C06`
+  (bit0 error clear, bit1 op-done, bit2 FIFO-ready, bits 13:10 GO-done). The model chains
+  state across GOs and pads on `AUTH_LAST` (`AUTH_BYTECNT` +0x390 reads 0, so the model
+  tracks the total length). QFPROM fuses are **not** needed — `0x79xxx` near `0x113774` is a
+  generic register-array writer (`0x113740`), not a secure-boot gate. See FINDINGS
+  "PBL authenticates SBL1 and jumps to it".
 - `ctx+0x38` is the PBL's **MMU-active guard**, not a fatal flag: set by `0x1107c0`
   after MMU enable, cleared by `0x110840` after disable, read at `0x1105b0` to skip
   re-enabling. It does not trigger hangs — in the `0x103e8c` crash arm it only adds a
