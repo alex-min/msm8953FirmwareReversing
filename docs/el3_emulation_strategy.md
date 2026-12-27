@@ -159,9 +159,10 @@ and whatever SBL1 leaves in registers or in TZ's RAM segments.**
 ### Recipe to derive the caller side (needs `sbl1.mbn` + `tz.mbn`)
 
 > [!note]
-> Run through REVA (per the maintainer's preference), with capstone as the
-> independent instruction-level check. Not yet executed in this environment —
-> the images are being fetched from the stock ROM.
+> Steps 3 and 4 are **done** (capstone, `harness/mbn.py`) — see
+> [[Derived from the images (executed)]] below. Steps 1–2 (the caller-side register
+> setup) are the remaining REVA task: SBL1 has no direct branch to pursue, because
+> the AArch32→AArch64 transition is indirect (see below), which needs a decompiler.
 
 1. **Find the branch in `sbl1.mbn`.** Grep the image for the literal
    `0x86500000` and for the ELF loader that parses `tz.mbn`'s program headers. The
@@ -179,6 +180,55 @@ and whatever SBL1 leaves in registers or in TZ's RAM segments.**
    tests: (a) does TZ's early code *read* that VA before writing it? A
    read-before-write is SBL1 handoff metadata. (b) Does `sbl1.mbn` contain any
    store targeting `0x866fd000`? Either hit proves SBL1 pre-fills it.
+
+### Derived from the images (executed)
+
+> [!success]
+> Run against the verified stock images (`dumps/tz.mbn`, `dumps/sbl1.mbn`;
+> SHA-256 byte-identical to the FINDINGS values) with `harness/mbn.py` (capstone).
+> These are evidence-backed from the binary.
+
+**The entry prologue treats `x0` and `x30` as live handoff inputs.** `tz.mbn` at
+`0x86500000`:
+
+```
+0x86500000  msr tpidr_el1, x30      ; stash incoming LR
+0x86500004  msr tpidrro_el0, x0     ; stash incoming x0
+0x86500008  bl  0x86501538          ; early check (reads 0x1815008 & 0x38)
+0x8650000c  cmp x0, #0
+0x86500010  mrs x0, tpidrro_el0     ; restore x0
+0x86500014  mrs x30, tpidr_el1      ; restore LR
+0x86500018  b.ne 0x8650157c
+```
+
+The check at `0x86501538` ends in `blr x30` when a hardware status bit is clear —
+TZ **calls the SBL1-provided LR as a subroutine**. That TZ preserves `x0`/`x30`
+across the check and can *call* `x30` is hard evidence both are live inputs from
+SBL1: `x0` is the boot/config argument (low 32 bits = SBL1's `r0`, since SBL1 is
+AArch32), `x30` a callable return/callback into SBL1.
+
+**TZ owns its EL3 setup.** The prologue installs `VBAR_EL3 = 0x86504000` (literal
+at `0x86500150`, confirming the FINDINGS value via a second site), masks `DAIF`
+(`0x1c0`), and derives a per-CPU index from `MPIDR_EL1` (`Aff0 + (Aff1<<2) + 1`).
+A cold/warm flag at `0x8650f154` gates re-init. `SP_EL3`/`SCTLR_EL3.M` are not
+touched in the first block — set later, not inherited.
+
+**`0x866fd000` is TZ-internal metadata, not an SBL1 scratch area.** The `PT_NULL`
+segment there carries a structured descriptor table from `tz.mbn`'s own file image
+(not a hash/cert blob; it contains e.g. `0x00180000`, the `sbl1` partition offset).
+Reference counts settle ownership: **`sbl1.mbn` references `0x866fd000` zero times**
+(word-literal scan), while **`tz.mbn` references it at four code/data sites**
+(`~0x865e82f8`–`0x865fe028`) plus the two ELF `p_vaddr` fields. So TZ populates and
+consumes it; nothing shows SBL1 pre-filling it. (Caveat: a `movw/movt`-encoded
+address in SBL1 would not appear as a word literal — the REVA follow-up should
+confirm against the decompiler.)
+
+**The AArch32→AArch64 transition is indirect.** `sbl1.mbn` holds a boot-image
+descriptor at `0x0804ebf0` giving `(load_base, entry) = (0x86500000, 0x86500000)`
+with size/flag fields, but it has **no CP15 `c12` (RMR) write** anywhere in its
+code segment — so SBL1 does not itself warm-reset the core into AArch64. The
+switch goes through a ROM/PBL service or mailbox, and tracing the exact register
+setup at the hand-off point is the remaining decompiler (REVA) task.
 
 ## Cold-start device-dependency order
 
