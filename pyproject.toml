@@ -6,4 +6,5 @@ requires-python = ">=3.14"
 dependencies = [
     "unicorn==2.1.4",
     "capstone==5.0.9",
+    "keystone-engine",  # assembles the AArch64 stubs in harness/el3_probe.py
 ]
