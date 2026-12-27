@@ -27,7 +27,10 @@ All research notes live in `docs/`.
   `msr`/`mrs`, MMU off, logs MMIO to trace cold init. `--mmio-fill 0xff` passes poll loops.
   `--into-qsee` continues through the EL3→S-EL1 eret into the QSEE secure-EL1 body (which
   cold-inits ~1.34M instructions to a `b .` park at `0x86577844`); it adds `_on_pstate` to
-  step over `msr`-immediate PSTATE writes Unicorn can't execute. Results in the EL3 strategy
+  step over `msr`-immediate PSTATE writes Unicorn can't execute. `--audit-dispatch` sweeps
+  all 49 EL3 dispatch-table handlers with `x20` pointing at a sentinel-filled caller buffer
+  and maps each handler's caller-pointer footprint, tagging nested dereferences read vs write
+  (FINDINGS "x20 audit: dynamic whole-table cross-check"). Results in the EL3 strategy
   note, "Userspace lift results", and FINDINGS "PBL emulation harness: first runs" / the
   Next-steps success block.
 

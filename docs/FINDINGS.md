@@ -2186,6 +2186,48 @@ reaches SBL1 with 7 GOs, and the `STUB_AND`/extra-RCG additions do not perturb i
 **Fuse dump** lives at `dumps/qfprom.bin` (gitignored — device-unique, potential
 keys/serials; never committed).
 
+### x20 audit: dynamic whole-table cross-check (`--audit-dispatch`, 2026-12-27)
+
+This is the dynamic complement to [[x20 audit: first pass]] and [[Central finding: TZ
+dereferences EL1-controlled pointers]]: instead of reading each handler's decompilation,
+drive every one of the 49 dispatch-table handlers in the `tz_lift` AArch64 lift and watch
+what it actually does with the caller buffer. `harness/tz_lift.py --audit-dispatch` enters
+each handler (`w28 = index`, `0x00..0x38`) on a cold machine with `x20` pointing at a buffer
+whose every 8-byte slot holds a distinctive value that is *also* a mappable pointer, so a
+nested dereference of an `x20`-derived value is caught and tagged **R** (read-from) or
+**W** (write-to).
+
+> [!success]
+> Result, across all 49 handlers: **only three follow the caller pointer, and all three
+> are reads.** No handler wrote through an `x20`-derived pointer.
+>
+> | idx | handler | nested reads | nested writes |
+> | --- | --- | --- | --- |
+> | `0x06` | `0x8650213c` | 25 | 0 |
+> | `0x07` | `0x86502144` | 25 | 0 |
+> | `0x0b` | `0x865021c4` | 537 | 0 |
+>
+> `0x06`/`0x07` parse a structure at `[x20+8]` via the helper at `0x86507270`–`0x86507318`
+> (byte+word reads). `0x0b` is the caller-pointer copy of [[The `0xb` caller-pointer copy
+> is a read, not a write]]: a byte-wise scan/copy loop (`0x8650720c`–`0x8650725c`) reading
+> from `[x20+8]`/`[x20+0xa]` — 537 byte reads here, i.e. a copy *from* the attacker address
+> into TZ memory, never the reverse.
+
+So the dynamic sweep independently reproduces the standing conclusion — the EL1→EL3 data
+flow is read-only through controlled pointers; the FID whitelist and the write allowlist
+(see [[False positive killed: FUN_86503304]]) are what stand between a caller and an EL3
+write. **Still no exploit.**
+
+> [!caution]
+> **Cold-machine caveat.** Each handler is entered without the QSEE cold-init having run,
+> so branches that depend on registers other than `x20` take the zero-filled path. The set
+> of offsets a handler is seen to touch is therefore a **floor**, not a proof of the whole
+> structure, and the "no write-through" result holds *within this probe* — handler write
+> paths that are gated behind state only established after cold-init are not exercised here.
+> The lead worth a closer look is `0x0b`'s 537-byte read loop: confirm statically whether
+> its length is caller-controlled and bounded (a potential over-read), which this probe
+> cannot settle on its own.
+
 ## Live test candidates
 
 > [!info]
