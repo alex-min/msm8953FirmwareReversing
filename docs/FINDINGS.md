@@ -2175,9 +2175,12 @@ loop (handle at `0x078af000`, remaining bytes `r4 = 0x5d84`):
    (high word `0x3FE00000`, captured) → `int(0.5) = 0`. So `handle[0x44] = 0`, hence `r8 = 0`.
 
 So the device's **max-transfer-size exponent `handle[0xdc]` is 0**, which halves to `int(0.5)=0`
-blocks per transfer. The harness never writes `handle[0xdc]` (no individual `str [..,#0xdc]`
-exists in the image; it is populated by block-device *detection* via a bulk device-info copy),
-so it stays `0` from zero-fill — the detection path that fills it is not taken in this boot.
+blocks per transfer. The harness never writes `handle[0xdc]` — a full-boot write-watch over the
+handle struct caught writes to 11 other fields (`+0,+4,+0x18,+0x1c,+0x20,+0x34,+0x3c,+0x44,
++0xa0,+0xa8,+0xb8`) but never `+0xdc`, and a whole-image scan finds **no store to `+0xd8`/`+0xdc`
+of any form** (immediate, `strd`, or the matched register-offset shapes). The field is populated
+only by a block-device *detection* path that is not present/reached in this boot, so it stays `0`
+from zero-fill.
 
 > [!caution]
 > **A faithful fix needs the block-device detection modelled one layer down, not a guessed
@@ -2255,12 +2258,18 @@ The notable structure is a **gated 256-bit device-unique block**:
 - A single 32-bit word `0xa60a8` is read separately at `0x0010b8c8`.
 
 > [!caution]
-> **Lead, not a vulnerability.** A 256-bit device-unique secret copied into a RAM buffer at
-> boot is attack-surface-relevant *if* that buffer persists and lies within a later read
-> primitive's reach (cf. [[peek — arbitrary read]] in the Firehose programmer). That would
-> require pinning the destination `r4` address, its lifetime, and whether it is within the
-> peek range — none of which is established here. Do not upgrade this to a disclosure path
-> without that evidence; it is recorded as a lead.
+> **Lead, not a vulnerability — and now downgraded.** A 256-bit device-unique secret copied
+> into RAM at boot is attack-surface-relevant *if* that buffer persists and lies within a later
+> read primitive's reach (cf. [[peek — arbitrary read]] in the Firehose programmer). The
+> destination is now pinned: the loader copies the eight words to **`0x08002c38`–`0x08002c58`**
+> (`r4 = 0x08002c38`, four 8-byte stores), at step ~341k during PBL hw-init. That address is in
+> the **on-chip boot SRAM** (`0x08000000` region, below SBL1's `0x08008010` load address) — a
+> scratch area every later boot stage reuses. So the secret almost certainly does **not**
+> survive to a Firehose/EDL session, which runs many stages later; disclosure via peek is
+> therefore unlikely. This is not *proven* (it would need the region's contents checked at
+> Firehose time on the device), but the lead is downgraded rather than open. What the PBL does
+> with the secret in between — e.g. feeding it to the crypto engine as a boot key — is the only
+> part still worth a look.
 
 ### x20 audit: dynamic whole-table cross-check (`--audit-dispatch`, 2026-12-27)
 
@@ -2516,19 +2525,23 @@ returning misleading success.
       or benign (`0x86505000` clamps to `min(len,cap)`; `0x21`/`0x2a` store caller values into
       TZ objects; `0x2a`'s indirect call is through a TZ global). The one narrow leftover is
       what the deferred-stored caller values in `0x21`/`0x2a` are used for on a later call.
-- [ ] **Workable harness task 1:** model the SBL1 block-device detection that fills
-      `handle[0xdc]`, so the chunked-transfer loop at `0x08041f3e` gets a non-zero max
-      transfer and SBL1 boots through (see the zero-size-loop correction above). The field is
-      never written in the current boot — find the detection branch the harness skips.
+- [ ] **Workable harness task 1 (blocked on device-layer RE):** model the SBL1 block-device
+      detection that fills `handle[0xdc]`, so the chunked-transfer loop at `0x08041f3e` gets a
+      non-zero max transfer and SBL1 boots through (see the zero-size-loop correction above).
+      Confirmed the field is never written by any store in the image, so the next step is to
+      trace the device open/probe sequence (from the transfer's caller `lr=0x8023cdd`) and find
+      where geometry detection lives and which device state the harness leaves unmodelled there.
+      A guessed `handle[0xdc]` is forbidden — this needs the detection reversed.
 - [x] **Workable harness task 2 (done):** exercise handlers *after* EL3 cold-init.
       `tz_lift.py --audit-dispatch-warm` runs cold-init to the S-EL1 handoff before each
       handler; result matches the cold sweep and still shows no write through a caller
       pointer with gated paths reachable. (A fuller version would also set up a NS→EL3 SMC
       trap frame rather than entering the dispatcher directly.)
-- [ ] **Lead from the fuse trace:** pin the destination `r4` of the PBL's 256-bit fuse-secret
-      copy (`0x10b7b8`), its lifetime, and whether it falls within the Firehose peek range —
-      the open question behind
-      [[What the PBL actually reads from the fuses (consumption trace, 2026-12-27)]].
+- [x] **Lead from the fuse trace — downgraded:** the 256-bit fuse secret's destination is
+      pinned at `0x08002c38`–`0x08002c58` (on-chip boot SRAM, reused by later stages), so it is
+      unlikely to survive to a Firehose/EDL peek; disclosure via peek is improbable (not proven
+      on-device). See [[What the PBL actually reads from the fuses (consumption trace,
+      2026-12-27)]]. Only remaining angle: what the PBL feeds the secret into (crypto boot key?).
 - [x] Resolve the two 64→32 truncation sites at `0x865025d0` / `0x865025e8` — **done**: `0x2f`
       is a cache-size getter (`CCSIDR_EL1`; caller arg is an L1/L2 selector), `0x30` returns the
       constant `0x3000`; the `ubfx` only zero-extends a small value into the return slot. Benign,
