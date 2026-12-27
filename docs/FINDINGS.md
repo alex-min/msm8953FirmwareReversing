@@ -2122,18 +2122,26 @@ What SBL1 does after entry (`0x08008010`), and what each wall needed:
    so every delay spun forever. The model advances the counter with guest execution. The
    PBL's own timer frame was `0x0b120000`; this is a different frame.
 
-With those, SBL1 reads the GPT and begins loading images — observed SDC CMD17/18 reads
-at LBAs `0x8000`/`0x8008`/`0x8018` (its own partition) and `0x8295`/`0x82f3`/`0x8302`
-(**other partitions**). Many of SBL1's device polls are bounded "retry N times then
-continue" loops (e.g. the 20-retry status poll at sbl1 `0x08026f40` → `0x08019f4c`, which
-reads a handle's bit8), so letting their timeouts expire does not wedge the boot.
+With those, SBL1 reads its image over SDC — observed CMD17/18 reads at LBAs
+`0x8000`/`0x8008`/`0x8018`/`0x8295`/`0x82f3`/`0x8302`, **all within `sbl1.mbn`** (401492
+bytes = 784 sectors, served at LBA `0x8000` by `--emmc-part`; `0x8302` = `0x8000`+770 is
+inside it), so these reads return real data. Many of SBL1's device polls are bounded
+"retry N times then continue" loops (e.g. the 20-retry status poll at sbl1 `0x08026f40`
+→ `0x08019f4c`, which reads a handle's bit8), so their timeouts do not wedge the boot.
 
 > [!caution]
-> **Next wall is eMMC content, not code.** The harness's `EmmcImage` synthesises a GPT
-> with a single boot partition holding `sbl1.mbn`; SBL1 wants the *other* images (tz, rpm,
-> devcfg, …) from their own partitions, which are empty here. Reaching the SBL1→TZ handoff
-> needs a multi-partition eMMC carrying at least `tz.mbn` at the LBA its GPT entry
-> advertises. `tz.mbn` is available locally; the others may not be.
+> **The real wall is a zero-progress transfer loop, rooted in an unmodeled device reply.**
+> SBL1 ends in the chunked-transfer loop at sbl1 `0x08041f3e`: it computes a chunk size
+> `r6 = count * sector_size` (`0x08041f48 mul r6, r0, sb`), does a transfer
+> (`bl 0x08019b74`), subtracts it from the remaining byte count `r4`, and polls a device
+> status bit0 (`bl 0x08016ea6`) before the next chunk. The size resolves to **0**, so `r4`
+> never decreases and the loop spins forever (even with the delay timer sped up so every
+> busy-wait clears instantly — confirmed at 18M instructions still in this loop). The zero
+> size traces back to device state the harness does not model — principally the `0xe1000`
+> command/response mailbox, whose peer is a co-processor and whose reply is stubbed to 0.
+> Getting past this needs the `0xe1000` peer protocol (and the `0x08016ea6` device)
+> reverse-engineered well enough to return the real reply/size, which is a substantial and
+> partly speculative effort, not another one-register stub.
 
 > [!danger]
 > **The ARM32 harness can never *execute* TZ.** SBL1 switches to AArch64 EL3 to enter TZ,
