@@ -278,6 +278,62 @@ class TzLift:
             print(f"  {kind}{size*8:<2} [x20+{off:#05x}]  pc={pc:#x}{v}")
         return buf_hits
 
+    # -- whole-table x20 audit -------------------------------------------------
+    # Each slot of the caller buffer is seeded with a distinctive value that is also
+    # a *mappable pointer* in a reserved window, so when TZ follows a buffer value as
+    # a pointer (a nested dereference of attacker-controlled data) it lands in that
+    # window and we see it -- and whether it is a READ (copy from the caller address)
+    # or a WRITE (store to the caller address = an arbitrary-write primitive).
+    SENTINEL_BASE = 0x5500000000
+    SENTINEL_SPAN = 0x100000
+
+    @classmethod
+    def _sentinel(cls, off):
+        return cls.SENTINEL_BASE | (off << 8) | 0xAA
+
+    def probe_handler(self, index, disp=0x86501c20, max_insns=60000):
+        """Enter one dispatch-table handler (w28=index) on a cold machine with x20
+        pointing at a sentinel-filled caller buffer. Return which buffer offsets the
+        handler reads/writes and every nested dereference of a buffer value, tagged
+        R/W. Cold-machine caveat: handler-internal branches that depend on registers
+        other than x20 take the zero-filled path, so the offset set is a floor, not a
+        proof of the complete structure."""
+        from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+        BUF, STK = 0x44000000, 0x50000000
+        self._map(BUF, 0x1000)
+        self._map(STK, 0x10000)
+        for off in range(0, 0x200, 8):
+            self.uc.mem_write(BUF + off, struct.pack("<Q", self._sentinel(off)))
+        reads, writes, nested = [], [], []
+
+        def on_buf(uc, access, addr, size, value, user):
+            if BUF <= addr < BUF + 0x1000:
+                (writes if access == 20 else reads).append((addr - BUF, size, value))
+            return True
+
+        def on_nested(uc, access, addr, size, value, user):
+            src = (addr >> 8) & 0xFFF            # which [x20+src] value was followed
+            pc = uc.reg_read(A.UC_ARM64_REG_PC)
+            nested.append(("W" if access == 20 else "R", src, addr, size, pc, value))
+            return True
+
+        self.uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, on_buf, None, BUF, BUF + 0x1000)
+        lo, hi = self.SENTINEL_BASE, self.SENTINEL_BASE + self.SENTINEL_SPAN
+        for p in range(lo, hi, PAGE):
+            if p not in self.mapped:
+                self.uc.mem_map(p, PAGE); self.mapped.add(p)
+        self.uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, on_nested, None, lo, hi)
+        self.uc.reg_write(A.UC_ARM64_REG_X20, BUF)
+        self.uc.reg_write(A.UC_ARM64_REG_X19, 0)
+        self.uc.reg_write(A.UC_ARM64_REG_X28, index)
+        self.uc.reg_write(A.UC_ARM64_REG_SP, STK + 0x8000)
+        try:
+            self.uc.emu_start(disp, 0, count=max_insns)
+            stop = "count"
+        except UcError as e:
+            stop = str(e).split(" (")[0]
+        return {"reads": reads, "writes": writes, "nested": nested, "stop": stop}
+
     def report(self, stop):
         print("== tz.mbn userspace lift ==")
         print(f"entry {ENTRY:#x}  stop: {stop}")
@@ -308,6 +364,46 @@ class TzLift:
                 break
 
 
+def audit_dispatch(path, lo=0x00, hi=0x38, max_insns=60000):
+    """Sweep the whole EL3 dispatch table (handler indices lo..hi), one fresh cold
+    machine per index, and print each handler's x20 structure footprint plus any
+    nested dereference of an attacker-controlled buffer value (R = read-from, W =
+    write-to). A handler that only reads [x20]/[x20+8] and writes a constant back to
+    [x20] is the benign SMC return-ABI shape; flags mark the ones that do more."""
+    print(f"== EL3 dispatch-table x20 audit ({path}) ==")
+    print(f"   table VA 0x86508350, indices {lo:#x}..{hi:#x}; cold-handler probe\n")
+    print(f"{'idx':>4} {'handler':>10}  {'x20 reads':<34} {'x20 writes':<14} {'nested(R/W)':<12} flags")
+    interesting = []
+    for idx in range(lo, hi + 1):
+        lift = TzLift(path)
+        tgt = struct.unpack("<Q", lift.uc.mem_read(0x86508350 + idx * 8, 8))[0]
+        r = lift.probe_handler(idx, max_insns=max_insns)
+        roff = sorted({o for o, _, _ in r["reads"]})
+        woff = sorted({o for o, _, _ in r["writes"]})
+        nr = sum(1 for n in r["nested"] if n[0] == "R")
+        nw = sum(1 for n in r["nested"] if n[0] == "W")
+        flags = []
+        if nw:
+            flags.append("WRITE-THROUGH-CALLER-PTR")   # candidate arbitrary write
+        if nr:
+            flags.append("reads-caller-ptr")
+        if any(o not in (0, 8) for o in woff):
+            flags.append("writes-nonreturn-slot")
+        tag = " ".join(flags)
+        if tag:
+            interesting.append((idx, tgt, tag, nr, nw))
+        rs = ",".join(hex(o) for o in roff) or "-"
+        ws = ",".join(hex(o) for o in woff) or "-"
+        print(f"{idx:>#4x} {tgt:>#10x}  {rs:<34} {ws:<14} {nr}/{nw:<10} {tag}")
+    print("\n-- handlers that do more than compare-and-return --")
+    for idx, tgt, tag, nr, nw in interesting:
+        print(f"  idx {idx:#04x} -> {tgt:#x}: {tag} (nested reads={nr}, writes={nw})")
+    if not any(nw for *_, nw in interesting):
+        print("  No handler WROTE through a caller-controlled pointer in this probe"
+              "\n  (consistent with the data-flow-is-TZ->EL1 finding; write paths are gated).")
+    return interesting
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image", nargs="?", default="dumps/tz.mbn")
@@ -323,7 +419,13 @@ def main():
                     help="jump straight to the x20 dispatcher with this w28 index and test x20 deref")
     ap.add_argument("--into-qsee", action="store_true",
                     help="continue through the EL3->S-EL1 eret into the QSEE body")
+    ap.add_argument("--audit-dispatch", action="store_true",
+                    help="sweep the whole EL3 dispatch table and map each handler's "
+                         "x20 (caller-pointer) footprint, flagging nested dereferences")
     args = ap.parse_args()
+    if args.audit_dispatch:
+        audit_dispatch(args.image, max_insns=args.max_insns if args.max_insns != 200000 else 60000)
+        return 0
     lift = TzLift(args.image, trace=args.trace, mmio_fill=args.mmio_fill,
                   apcs=not args.no_apcs, into_qsee=args.into_qsee)
     if args.dispatch is not None:
