@@ -291,15 +291,23 @@ class TzLift:
     def _sentinel(cls, off):
         return cls.SENTINEL_BASE | (off << 8) | 0xAA
 
-    def probe_handler(self, index, disp=0x86501c20, max_insns=60000):
-        """Enter one dispatch-table handler (w28=index) on a cold machine with x20
-        pointing at a sentinel-filled caller buffer. Return which buffer offsets the
-        handler reads/writes and every nested dereference of a buffer value, tagged
-        R/W. Cold-machine caveat: handler-internal branches that depend on registers
-        other than x20 take the zero-filled path, so the offset set is a floor, not a
-        proof of the complete structure."""
+    def probe_handler(self, index, disp=0x86501c20, max_insns=60000, warm=False):
+        """Enter one dispatch-table handler (w28=index) with x20 pointing at a
+        sentinel-filled caller buffer. Return which buffer offsets the handler
+        reads/writes and every nested dereference of a buffer value, tagged R/W.
+
+        warm=False (default): cold machine. Handler-internal branches that depend on
+        registers other than x20 take the zero-filled path, so the offset set is a
+        floor, not a proof of the complete structure.
+
+        warm=True: run EL3 cold-init to the S-EL1 eret handoff first, so the handler
+        executes with the EL3 context-save areas and globals that cold-init set up --
+        exercising the state-dependent (gated) paths the cold probe cannot reach."""
         from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
         BUF, STK = 0x44000000, 0x50000000
+        if warm:
+            # run ENTRY -> cold init -> eret handoff (stops there, into_qsee False)
+            self.run(max_insns=4_000_000)
         self._map(BUF, 0x1000)
         self._map(STK, 0x10000)
         for off in range(0, 0x200, 8):
@@ -364,20 +372,23 @@ class TzLift:
                 break
 
 
-def audit_dispatch(path, lo=0x00, hi=0x38, max_insns=60000):
-    """Sweep the whole EL3 dispatch table (handler indices lo..hi), one fresh cold
-    machine per index, and print each handler's x20 structure footprint plus any
-    nested dereference of an attacker-controlled buffer value (R = read-from, W =
-    write-to). A handler that only reads [x20]/[x20+8] and writes a constant back to
-    [x20] is the benign SMC return-ABI shape; flags mark the ones that do more."""
+def audit_dispatch(path, lo=0x00, hi=0x38, max_insns=60000, warm=False):
+    """Sweep the whole EL3 dispatch table (handler indices lo..hi), one fresh machine
+    per index, and print each handler's x20 structure footprint plus any nested
+    dereference of an attacker-controlled buffer value (R = read-from, W = write-to).
+    A handler that only reads [x20]/[x20+8] and writes a constant back to [x20] is the
+    benign SMC return-ABI shape; flags mark the ones that do more. warm=True runs EL3
+    cold-init to the S-EL1 handoff before each handler so state-dependent (gated) paths
+    are exercised."""
+    kind = "warm (post-cold-init)" if warm else "cold-handler"
     print(f"== EL3 dispatch-table x20 audit ({path}) ==")
-    print(f"   table VA 0x86508350, indices {lo:#x}..{hi:#x}; cold-handler probe\n")
+    print(f"   table VA 0x86508350, indices {lo:#x}..{hi:#x}; {kind} probe\n")
     print(f"{'idx':>4} {'handler':>10}  {'x20 reads':<34} {'x20 writes':<14} {'nested(R/W)':<12} flags")
     interesting = []
     for idx in range(lo, hi + 1):
         lift = TzLift(path)
         tgt = struct.unpack("<Q", lift.uc.mem_read(0x86508350 + idx * 8, 8))[0]
-        r = lift.probe_handler(idx, max_insns=max_insns)
+        r = lift.probe_handler(idx, max_insns=max_insns, warm=warm)
         roff = sorted({o for o, _, _ in r["reads"]})
         woff = sorted({o for o, _, _ in r["writes"]})
         nr = sum(1 for n in r["nested"] if n[0] == "R")
@@ -422,9 +433,14 @@ def main():
     ap.add_argument("--audit-dispatch", action="store_true",
                     help="sweep the whole EL3 dispatch table and map each handler's "
                          "x20 (caller-pointer) footprint, flagging nested dereferences")
+    ap.add_argument("--audit-dispatch-warm", action="store_true",
+                    help="like --audit-dispatch, but run EL3 cold-init to the S-EL1 handoff "
+                         "before each handler so state-dependent (gated) paths are exercised")
     args = ap.parse_args()
-    if args.audit_dispatch:
-        audit_dispatch(args.image, max_insns=args.max_insns if args.max_insns != 200000 else 60000)
+    if args.audit_dispatch or args.audit_dispatch_warm:
+        audit_dispatch(args.image,
+                       max_insns=args.max_insns if args.max_insns != 200000 else 60000,
+                       warm=args.audit_dispatch_warm)
         return 0
     lift = TzLift(args.image, trace=args.trace, mmio_fill=args.mmio_fill,
                   apcs=not args.no_apcs, into_qsee=args.into_qsee)
