@@ -2235,8 +2235,9 @@ fuses onto the boot's trust decisions — the point of loading real fuses.
 > the offsets, widths, reader PCs and inferred roles are recorded here — **never the values**.
 > Reproduce locally with the read-hook; do not paste fuse contents into committed notes.
 
-Boot-config words (already understood, see [[Real QFPROM fuses boot the PBL to SBL1
-(`--qfprom`, 2026-12-27)]]): `0xa2090` (the "bit0 must be 0" gate, read at `0x1000f4`),
+Boot-config words (already understood, see
+[[Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)]]): `0xa2090` (the
+"bit0 must be 0" gate, read at `0x1000f4`),
 `0xa601c` (bit3 selects the boot-mode register, `0x1052a8`), `0xa602c` (boot mode / index,
 `0x10018c`), `0xa606c`, plus `0xa6034`/`0xa607c`/`0xa6080`/`0xa60b0` config words read in the
 hw-init region `0x109e10`–`0x10b924`.
@@ -2263,8 +2264,9 @@ The notable structure is a **gated 256-bit device-unique block**:
 
 ### x20 audit: dynamic whole-table cross-check (`--audit-dispatch`, 2026-12-27)
 
-This is the dynamic complement to [[x20 audit: first pass]] and [[Central finding: TZ
-dereferences EL1-controlled pointers]]: instead of reading each handler's decompilation,
+This is the dynamic complement to [[x20 audit: first pass]] and
+[[Central finding: TZ dereferences EL1-controlled pointers]]: instead of reading each
+handler's decompilation,
 drive every one of the 49 dispatch-table handlers in the `tz_lift` AArch64 lift and watch
 what it actually does with the caller buffer. `harness/tz_lift.py --audit-dispatch` enters
 each handler (`w28 = index`, `0x00..0x38`) on a cold machine with `x20` pointing at a buffer
@@ -2283,8 +2285,9 @@ nested dereference of an `x20`-derived value is caught and tagged **R** (read-fr
 > | `0x0b` | `0x865021c4` | 537 | 0 |
 >
 > `0x06`/`0x07` parse a structure at `[x20+8]` via the helper at `0x86507270`–`0x86507318`
-> (byte+word reads). `0x0b` is the caller-pointer copy of [[The `0xb` caller-pointer copy
-> is a read, not a write]]: a byte-wise scan/copy loop (`0x8650720c`–`0x8650725c`) reading
+> (byte+word reads). `0x0b` is the caller-pointer copy of
+> [[The `0xb` caller-pointer copy is a read, not a write]]: a byte-wise scan/copy loop
+> (`0x8650720c`–`0x8650725c`) reading
 > from `[x20+8]`/`[x20+0xa]` — 537 byte reads here, i.e. a copy *from* the attacker address
 > into TZ memory, never the reverse.
 
@@ -2345,8 +2348,8 @@ What the harness does now:
 
 > [!danger]
 > **Out of scope — do not attempt: a single end-to-end BootROM→SBL1→TZ emulation.** TZ runs
-> at AArch64 EL3 and Unicorn 2.x cannot execute AArch64 EL3 (settled empirically in [[EL3
-> emulation strategy for MSM8953]]). No model or stub changes this; it is a property of the
+> at AArch64 EL3 and Unicorn 2.x cannot execute AArch64 EL3 (settled empirically in
+> [[EL3 emulation strategy for MSM8953]]). No model or stub changes this; it is a property of the
 > engine. The ARM32 PBL/SBL1 harness and the AArch64 `tz_lift` are therefore permanently two
 > tracks — the most the ARM32 side can show is SBL1 *authenticating* `tz.mbn` and reaching the
 > handoff. Closing this would mean replacing Unicorn with full-system QEMU AArch64, a different
@@ -2476,8 +2479,9 @@ returning misleading success.
 
 - [~] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. **Dynamic whole-table pass done** (`tz_lift.py
-      --audit-dispatch`, see [[x20 audit: dynamic whole-table cross-check (`--audit-dispatch`,
-      2026-12-27)]]): only `0x06`/`0x07`/`0x0b` follow the caller pointer, all reads, none
+      --audit-dispatch`, see
+      [[x20 audit: dynamic whole-table cross-check (`--audit-dispatch`, 2026-12-27)]]): only
+      `0x06`/`0x07`/`0x0b` follow the caller pointer, all reads, none
       writing through it; `0x0b`'s copy is a fixed `0x210` behind a gate. Remaining as a
       static task: the cold-handler probe's floor does not exercise gated write paths, so
       still confirm `0x8650247c` (offsets copied into an allocated object), `0x8650257c` (two
@@ -2494,8 +2498,8 @@ returning misleading success.
       trap frame rather than entering the dispatcher directly.)
 - [ ] **Lead from the fuse trace:** pin the destination `r4` of the PBL's 256-bit fuse-secret
       copy (`0x10b7b8`), its lifetime, and whether it falls within the Firehose peek range —
-      the open question behind [[What the PBL actually reads from the fuses (consumption
-      trace, 2026-12-27)]].
+      the open question behind
+      [[What the PBL actually reads from the fuses (consumption trace, 2026-12-27)]].
 - [ ] Resolve the two 64→32 truncation sites at `0x865025d0` / `0x865025e8` and check whether
       their results feed later range checks.
 - [x] Confirm which handset this is — **sakura** (Redmi 6 Pro); stock images in `dumps/`
