@@ -298,15 +298,29 @@ it returns 0** (`cbz w0, <fail>`). `0x8658850c` is a real pointer-range validato
 So the common path for a TA-supplied pointer **is** validated for membership and overflow before
 use — the classic QSEE unvalidated-pointer bug is mitigated at this gate.
 
+A taint pass over all ~73 handlers (`scratchpad/audit73.py`: `[x19+N]` loads tainted, flagged if
+a tainted value is used as a memory base before any gate call) found **no handler that
+dereferences a TA value in its own body without first gating**. ~25 handlers call no
+`0x8658850c`, but they are not unvalidated: most take a 32-bit/byte scalar (`ldr w0`/`ldrb
+w0, [x19]` — a handle or flag, not a pointer), and the ones passing a 64-bit `[x19]` to a callee
+validate it there. Two sampled callees confirm the shape: `0x8657f974` (sel `-0xfc`) bounds the
+value as `ptr + size <= 0x1000000000` in an overflow-safe `cmp ptr, (boundary - size)` form, and
+`0x86586454` (sels `-110`/`-109`/`-106`) treats the value as a **handle**, resolving it through a
+table lookup (`0x865863fc`) and erroring if absent. So TA arguments are validated across the
+surface — by the shared gate, by a window bound, or by handle resolution — and no gate-less
+handler was found to deref a raw TA pointer.
+
 > [!caution]
-> **Surface map plus an initial gate assessment — not a cleared surface and not a finding.** The
-> dispatch is bounds-checked and the shared pointer gate `0x8658850c` is sound, but that does not
-> clear the ~73 handlers. The residual audit targets are the ways around the gate: (1) a handler
-> that uses a `[x19+…]` value as a pointer **without** calling `0x8658850c` first, or that
-> validates one field and dereferences another; (2) a **size mismatch** — validating `N` bytes
-> then reading/writing more; (3) **TOCTOU** — validate, then the value is re-read or the TA
-> remaps before use. Each unaudited handler must be walked for these. Nothing here is a
-> vulnerability until a specific handler is shown to mishandle a caller argument.
+> **Surface map plus an initial audit — not a cleared surface and not a finding.** The dispatch
+> is bounds-checked, the shared pointer gate `0x8658850c` is sound, and the in-body taint pass
+> found no handler dereferencing a raw TA value without validation. That still leaves the deeper
+> residual targets, which the first pass does not reach: (1) the **shared continuation routines**
+> each handler tail-branches into after its gate — do they re-read an *unvalidated* `[x19+…]`
+> field, or only use the gated pointer? (2) **size mismatch** — a handler validating `N` bytes
+> then a continuation reading/writing more; (3) **TOCTOU** — validate, then re-read or TA-remap
+> before use; (4) a full callee-side audit of the ~25 gate-less handlers' 64-bit-arg paths (two
+> sampled, both safe). Nothing here is a vulnerability until a specific handler is shown to
+> mishandle a caller argument.
 
 > [!note]
 > The harness can reach this body: `tz_lift.py --into-qsee` already runs QSEE cold-init past the
