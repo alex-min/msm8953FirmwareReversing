@@ -43,9 +43,10 @@ BOOT_CONFIG_0A601C = 0x000A601C  # bit3 set -> boot mode comes from 0xa602c
 BOOT_MODE_REG = 0x000A602C  # [3:1] boot mode, [7:6] index, [5] init path
 BIT5_CLEAR_SLOT = RAM_BASE + 0x10000  # ldr pc,[0x00210000] path reads from here
 
-RAM_EVENT_LOG_FN = 0x00103E8C  # log(file, code, arg, line) -- the PBL's only "console"
+RAM_EVENT_LOG_FN = 0x00103E8C  # log(file, line, code, arg) -- the PBL's only "console"
 CTX_ADDR = 0x0021863C  # get_ctx() result
-CTX_FATAL_OFF = 0x38  # == 1 -> next log call runs the crash dump and hangs
+CTX_FATAL_OFF = 0x38  # MMU-active guard (not a fatal flag): 1 = MMU on; in the log-fn
+                      # crash arm it only adds a RAM scrub before the hang
 
 # `mcr p15,0,r0,c13,c0,0` (FCSEIDR write) at the top of the 0x110478 function.
 FCSE_WRITE_OFF = 0x1047C  # file offset within the ROM window

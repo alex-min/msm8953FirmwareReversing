@@ -1893,6 +1893,68 @@ primitive on its own.
   `0x10f000(ctx, template, 0)` (zero length) then `0x10f068(ctx, 0x78)`, which **zeros
   the ctx** (writes observed at `0x10f0ac`).
 
+### Corrected: ctx+0x38 is an MMU-active guard, not a fatal flag
+
+> [!warning]
+> **This retires the `+0x38` bullet above and the same claim in `AGENTS.md`.**
+> `ctx+0x38` is not a fatal flag: it records **whether the MMU is enabled**. The retired
+> claim — "the next `0x103e8c` call wipes RAM and hangs at `0x100258`" — is wrong about
+> the wipe: the hang path is real, but the RAM wipe never happened in any observed run
+> (reproduced below).
+
+What the flag actually does:
+
+- **Set/cleared around the MMU enable/disable pair.** `0x1107c0` stores 1 immediately
+  after `bl 0x110478` (MMU/cache enable: FCSEIDR, TTBR, DACR, TLB inv, SCTLR) inside the
+  ctx-init function `0x11059c`; `0x110840` stores 0 right after `bl 0x11044c`
+  (MMU/cache disable) in `0x110830`.
+- **Gates MMU-enable re-entry.** `0x1105b0` (`ldr r0,[r4,#0x38]; cmp r0,#1;
+  beq 0x1107c4`) is the only read of `ctx+0x38` that gates any CP15 work: when the MMU is
+  already on it skips the whole enable sequence (including the TLB invalidations at
+  `0x110494`/`0x1104d8`). Every `mcr p15` in the dump lives in `0x110000–0x1104ec` plus
+  the reset block `0x100094–0x1002e4`; the crash-arm read `0x103f88` precedes none of
+  them, so nothing MMU-related consults the flag except `0x1105b0`.
+- **Only adds a scrub inside the crash arm — it never triggers the hang.** In `0x103e8c`
+  the crash arm at `0x103f80` is entered on `code & 0xff00 > 0x7f00` (`0x103f70`, e.g.
+  fatal code `0x78100`) or `0xa601c` bit0 set (`0x1053b8` test at `0x103f74`; when the
+  bit is *clear* the call diverts to the dispatcher `0x1035bc` instead). Only once inside
+  does `0x103f88` read the flag: 1 → run the scrub `0x103f94..0x1040d0`, 0 → skip it —
+  and **both outcomes converge on `0x1040d4 → 0x100258`** (the hang). The flag decides
+  nothing about whether the hang happens.
+
+Census — every `[reg,#0x38]` in the dump: **52 sites → 22 literal/stack-based (pc/sp) →
+30 struct-shaped → exactly 5 are the ctx**: `0x1105b0`, `0x1107c0`, `0x110840`
+(ctx-init), `0x103f88` (base from `get_ctx` at `0x103f80`), `0x10f0ac` (the
+`0x10f068(ctx, 0x78)` zeroing loop). The other 25 resolve to other bases — literal
+addresses (`0x80034b0`, `0x8003154`, `0x183f000`, `0x1832000`, `0x1830000`), `arg+0x24`
+heap descriptors (real offset `+0x5c`), table elements, pointer-field derefs, structs
+larger than the 0x78-byte ctx — or were walked back and found to have **no ctx evidence
+at all**: `0x101510`, `0x10aa3c`, `0x1115b0`/`0x1115cc`. Those three are checked and
+closed, not open leads; nothing else in the image reads or writes `ctx+0x38`.
+
+Runtime confirmation (400k steps): the flag tracks MMU state through three full cycles —
+zeroed with the ctx at step 6593 (`0x10f0ac`) → read 0 at 6928 → set 1 at 28290 →
+cleared at 339343 → read 0 at 339376 → set 1 at 360738 → cleared at 362631 → read 0 at
+362664 → set 1 at 384026 (final value 1). The only PCs that ever touched `0x00218674`
+were those four. Both log calls (steps 339233, 362524) diverted to the dispatcher with
+execution continuing afterwards; crash arm, flag read, epilogue and `0x100258`: **0 hits
+each**.
+
+The originally observed hang, reproduced: running the harness **without** the clock model
+(the pre-stub configuration) gives the documented fatal end-to-end — `0x01816004`
+(crypto_clk_src CMD_RCGR) receives UPDATE=1 at step 6867 and never self-clears, the
+1000-iteration poll at `0x116538` spins (6892…24874) and times out at 24892, the fatal
+event `0x78100` fires at `pbl_hw_init.c:0x116` (caller `lr=0x103a20`), the log call
+(`file=0x103a2c line=0x116 code=0x78100 arg=0`) enters the crash arm at 24954, reads
+**`ctx+0x38 == 0`** at 24958 (the setter `0x1107c0` was never reached — 0 hits), skips
+the scrub, and hangs: `0x1040d4` at 24961 → harness stop "reached hang loop at
+`0x100258`" at 24963. So the original hang was exactly this poll timeout, and **no RAM
+wipe occurred** — the "wipes RAM" wording was a static reading added to `AGENTS.md` in
+`08180b7` (Dec 26); the original FINDINGS entry (`d7bdfcf`, Dec 25) said only that `+0x38`
+is "the gate the fatal-event path checks at `0x103f80`", and no run record of a wipe
+exists. With the clock model in place the same poll clears normally and the crash arm is
+never entered (0 hits over 400k steps).
+
 ### USB/IP export: three-phase control transfer
 
 > [!warning] USB/IP validation successful: three-phase control transfer (setup → data → status) completed with proper XferNotReady signaling via USB/IP on TCP 3240. SETSTALL on ep0 correctly signaled unsupported string descriptor, and PBL continued execution normally without hanging or crashing.
@@ -1905,7 +1967,8 @@ primitive on its own.
   while `ep0state == EP0_SETUP_PHASE` (PBL `ctx+0xa1 == 1`), the DATA stage, then STATUS,
   with XferNotReady signalling between phases.
 - `SETSTALL` on ep0 correctly signals an unsupported string descriptor; the PBL keeps
-  running afterwards (no fatal flag, no hang).
+  running afterwards (no hang — the crash arm is never entered; `ctx+0x38` is not a gate,
+  see [[Corrected: ctx+0x38 is an MMU-active guard, not a fatal flag]]).
 
 ### Divergence: branches at `0x117388` fall through
 

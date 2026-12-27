@@ -99,9 +99,13 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   backup at the last LBA — a one-header disk is rejected), and takes the device size from
   `EXT_CSD[215:212]` (`0x104c3c`); an all-zero `EXT_CSD` makes size 0 and the flow dies.
   `--emmc IMG` / `--emmc-part FILE:LBA` feed it images.
-- `ctx+0x38 == 1` is the PBL's **fatal flag**, not a gate to reach: the next
-  `0x103e8c(file, code, arg, line)` call then wipes RAM and hangs at `0x100258`
-  (crash dump). The PBL has **no UART** — `0x103e8c` writes a 5-entry RAM event
+- `ctx+0x38` is the PBL's **MMU-active guard**, not a fatal flag: set by `0x1107c0`
+  after MMU enable, cleared by `0x110840` after disable, read at `0x1105b0` to skip
+  re-enabling. It does not trigger hangs — in the `0x103e8c` crash arm it only adds a
+  RAM scrub before the hang; the old "next log call wipes RAM and hangs at `0x100258`"
+  claim is retired (pre-stub reproduction: the fatal fires with the flag at 0, no
+  scrub). See FINDINGS "Corrected: ctx+0x38 is an MMU-active guard, not a fatal flag".
+  The PBL has **no UART** — `0x103e8c` writes a 5-entry RAM event
   ring; the harness taps it as `PBL-LOG`. Strings name the modules:
   `pbl_{auth,error_handler,flash_sdcc,flash,hw_init,mc,ram_init,sahara}.c`,
   `pbl_elf_loader.c`, `pbl_timer.c`.

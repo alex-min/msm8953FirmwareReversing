@@ -98,7 +98,7 @@ def _context(uc):
     log(f"context struct at {CTX_ADDR:#010x}:")
     for i, v in enumerate(vals):
         off = 4 * i
-        mark = "  <-- fatal flag: 1 = crash dump on next log call" if off == CTX_FATAL_OFF else ""
+        mark = "  <-- MMU-active guard: 1 = MMU on (adds scrub in crash arm)" if off == CTX_FATAL_OFF else ""
         _row(f"+0x{off:02x} = 0x{v:08x}{mark}")
 
 
