@@ -2355,6 +2355,25 @@ caller values they take are clamped, stored for deferred use, or used only as sm
 Net: no new primitive. The remaining open sub-question is narrow — what the deferred-stored
 caller values in `0x21`/`0x2a` are used for on a *later* call.
 
+**Where the deferred data lives — the per-core SMC staging buffer.** The allocator
+`0x86502c2c(type)` is not a fresh allocation: for `type==3` it returns
+`0x8650d700 + cpu_index*0x210` (`madd x0, idx, #0x210, 0x8650d700`, `cpu_index` from
+`0x86508220`), and for `type 0..2` a pointer from the table at `0x8650d6e0`. So it hands back a
+**persistent per-core buffer** (stride `0x210`). Handler `0x0b` fills that whole `0x210` buffer
+from the caller pointer (its copy length `0x210` is exactly the stride), and `0x21` writes four
+caller words into it at `+0/+8/+0x10/+0x18` with a type tag `+0x208=5`. So caller-supplied SMC
+data persists at a fixed per-core address across calls.
+
+> [!caution]
+> **This is the cross-call surface worth the next look — recorded as a lead, not a finding.**
+> A "stage then commit" SMC pattern is only dangerous if a *later* handler reads one of the
+> staged words from `0x8650d700+cpu*0x210` and uses it as a pointer/length/index without
+> re-validating. The direct-deref audit (above) found no handler that does so in a single call,
+> but the deferred consumer has not been traced. Next step: find the handlers that *read*
+> (rather than write) the per-core buffer — the consumer keyed on the `+0x208` type tag — and
+> check whether the staged caller words reach a dereference unchecked. No claim of a primitive
+> until that is done.
+
 > [!tip]
 > **`0x0b` lead resolved — fixed length, and gated.** Static read of the handler
 > (`0x865021c4`): it takes `x25 = [x20+8]` (the caller pointer), and only if the check at
@@ -2525,13 +2544,20 @@ returning misleading success.
       or benign (`0x86505000` clamps to `min(len,cap)`; `0x21`/`0x2a` store caller values into
       TZ objects; `0x2a`'s indirect call is through a TZ global). The one narrow leftover is
       what the deferred-stored caller values in `0x21`/`0x2a` are used for on a later call.
+- [ ] **Promising TZ lead — the per-core SMC staging buffer.** Handlers `0x21`/`0x0b`/`0x2a`
+      persist caller-supplied data into `0x8650d700 + cpu*0x210` (see "Static follow-up on the
+      flagged handlers"). Trace the handler(s) that *read* this buffer (the consumer keyed on
+      the `+0x208` type tag) and check whether a staged caller word reaches a dereference
+      unvalidated. This is the one cross-call surface the direct-deref audit cannot settle.
 - [ ] **Workable harness task 1 (blocked on device-layer RE):** model the SBL1 block-device
       detection that fills `handle[0xdc]`, so the chunked-transfer loop at `0x08041f3e` gets a
       non-zero max transfer and SBL1 boots through (see the zero-size-loop correction above).
-      Confirmed the field is never written by any store in the image, so the next step is to
-      trace the device open/probe sequence (from the transfer's caller `lr=0x8023cdd`) and find
-      where geometry detection lives and which device state the harness leaves unmodelled there.
-      A guessed `handle[0xdc]` is forbidden — this needs the detection reversed.
+      Confirmed exhaustively: the field is never written by any store in the image, and the
+      device-open path (`0x8019f3c` open → `0x8019fe4` arg-validate → config `0x8046108`) sets
+      11 other handle fields but never geometry. So the geometry must come from physical-device
+      enumeration (CSD/EXT_CSD) during driver registration, a path not exercised here. Next: find
+      that enumeration and the device state the harness leaves unmodelled. A guessed
+      `handle[0xdc]` is forbidden — this needs the detection reversed.
 - [x] **Workable harness task 2 (done):** exercise handlers *after* EL3 cold-init.
       `tz_lift.py --audit-dispatch-warm` runs cold-init to the S-EL1 handoff before each
       handler; result matches the cold sweep and still shows no write through a caller
