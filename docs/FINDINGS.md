@@ -53,6 +53,10 @@ Referenced artifacts, with the binary each address belongs to:
 - **[[PBL emulation plan for MSM8953]]** — `pbl_emulation_plan.md` — running the BootROM
   off-device. Memory map, reset register contract, Sahara module map. Harness built;
   first runs diverge at `0x117388` — see [[PBL emulation harness: first runs]].
+- **[[EL3 emulation strategy for MSM8953]]** — `el3_emulation_strategy.md` — whether/how
+  to emulate the EL3 firmware. Settles empirically that Unicorn 2.x does **not** execute
+  AArch64 EL3 (`harness/el3_probe.py`); ranks the strategies; gives the SBL1→TZ handoff
+  recipe and the cold-start device-dependency order.
 
 ## Target and boot chain
 
@@ -2002,6 +2006,13 @@ Two eliminations already done:
 > isolated `mcr`/`mrc` round-trip returned `0xc0000008` for a written `0x123`, and a
 > direct page-table-enable test threw `Unhandled CPU exception`. Whether Unicorn emulates
 > the ARM system MMU at all is unresolved.
+
+> [!tip]
+> **Cross-ISA data point (new).** The AArch64 probe in
+> [[EL3 emulation strategy for MSM8953]] shows the same symptom: enabling `SCTLR.M`
+> throws `UC_ERR_EXCEPTION` on the next fetch even for a correct identity map, at both
+> EL1 and EL3. Two ISAs, one symptom — Unicorn's guest page-table translation is not
+> usable, which is why `--no-mmu` (flat physical memory) is the right default here.
 
 ### Harness quirks (confirmed this session)
 
