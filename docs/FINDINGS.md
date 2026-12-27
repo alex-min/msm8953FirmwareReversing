@@ -2629,8 +2629,14 @@ returning misleading success.
         block. All **72** handlers read only scalar arg words; **none** follows a caller word as a
         pointer. See [[Dynamic cross-check: the `--audit-syscalls` sweep]]. Floor only: the parked
         gate rejects the sentinel before the copy bodies.
-      - [ ] **Still open:** the static continuation walk for size-mismatch/TOCTOU behind the gate,
-        and a live current-task object so `--audit-syscalls` exercises the post-gate copy paths.
+      - [x] **Size-mismatch class — closed.** All 84 `bl 0x8658850c` sites classified by `x1`
+        (size) setter (`scratchpad/gatesize.py`): 52 pass a constant (fixed-struct validation),
+        and every non-constant (caller-derived) size belongs to a validate-then-`return-error`
+        handler that never copies. No handler gates a caller length then copies a different count.
+        See [[The gate-size audit closes the size-mismatch class]].
+      - [ ] **Still open:** the continuation-reread / TOCTOU walk (little surface left given the
+        fixed-size-real-work vs. caller-size-but-no-copy split), and a live current-task object so
+        `--audit-syscalls` exercises the post-gate copy paths.
 - [~] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. **Dynamic whole-table pass done** (`tz_lift.py
       --audit-dispatch`, see

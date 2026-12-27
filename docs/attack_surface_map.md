@@ -317,10 +317,35 @@ handler was found to deref a raw TA pointer.
 > residual targets, which the first pass does not reach: (1) the **shared continuation routines**
 > each handler tail-branches into after its gate — do they re-read an *unvalidated* `[x19+…]`
 > field, or only use the gated pointer? (2) **size mismatch** — a handler validating `N` bytes
-> then a continuation reading/writing more; (3) **TOCTOU** — validate, then re-read or TA-remap
+> then a continuation reading/writing more — *see "The gate-size audit closes the size-mismatch
+> class" below: checked and closed*; (3) **TOCTOU** — validate, then re-read or TA-remap
 > before use; (4) a full callee-side audit of the ~25 gate-less handlers' 64-bit-arg paths (two
 > sampled, both safe). Nothing here is a vulnerability until a specific handler is shown to
 > mishandle a caller argument.
+
+### The gate-size audit closes the size-mismatch class
+
+The gate `0x8658850c` takes `(x0 = ptr, x1 = size, x2 = task, w3 = code, w4 = flag)` and rejects
+`size == 0`, a null ptr/task, and a `ptr + size` 64-bit wrap (`cmn x19,x22; cset hs`) before the
+region-membership check. A size-mismatch bug needs a handler that gates a **caller-controlled**
+length and then copies a *different* count, so the question reduces to: which gate calls take a
+caller length? Scanning all **84** `bl 0x8658850c` sites and classifying the `x1` setter
+(`scratchpad/gatesize.py`):
+
+- **52 pass a constant** (`1,4,8,0x1c,0x20,0x24,0x3a,0x40`) — fixed-struct validation; the gate
+  proves the pointer covers exactly that many bytes. No caller length, no mismatch.
+- **The non-constant sizes all belong to validate-then-**`return-error` **handlers.** Every gate
+  call whose size comes from the `[x19]` arg block (`0x86583204`, `0x86583be0`, `0x86583d9c`) or
+  from a TZ object field (`0x86583c50` ← `[x20]`, `0x8658485c` ← `[x5]`, …) is immediately
+  followed by `cbz w0, <err>` and, on success, an `ldp` of the pair into log arguments, a log
+  call, and a **negative error return** (`-0x5f`, `-0x67`, `-0x73`, `-0x22`) through the shared
+  tail `0x8658465c`/`0x86583ae8`. None of them copies. These are defensively-validated
+  stub/unsupported syscalls.
+
+So no handler validates a caller length and then performs a copy of a different size: the
+real-work handlers copy fixed, gate-proven extents, and the handlers that take a caller length
+refuse the call. Residual (2) is closed; (1) continuation re-reads and (3) TOCTOU remain, though
+the same split (fixed-size real work vs. caller-size-but-no-copy) leaves them little surface.
 
 ### Dynamic cross-check: the `--audit-syscalls` sweep
 
