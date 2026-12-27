@@ -233,8 +233,8 @@ audited — see [[Central finding: TZ dereferences EL1-controlled pointers]] and
 x20-audit sections). The **QSEE secure-EL1 OS** at `0x86540000` is a separate body with its own
 attack surface: the syscalls that secure-EL0 **trusted apps** make into the QSEE kernel. That is
 the classic Qualcomm TrustZone surface (Beniamini's QSEE syscall work, cf.
-`docs/trustzone_vulnerability_inventory.md`). This section maps the entry chain; the per-syscall
-audit is not yet done.
+`docs/trustzone_vulnerability_inventory.md`). This section maps the entry chain and the syscall
+table; the per-syscall argument audit is not yet done.
 
 The chain, all read directly from the binary:
 
@@ -244,21 +244,50 @@ The chain, all read directly from the binary:
 | Vector base | `VBAR_EL1 = 0x86541000` | the S-EL1 exception vector table (ARMv8 layout, 16 × `0x80`) |
 | Lower-EL AArch64 sync | `0x86541400` (`VBAR+0x400`) | reads `ESR_EL1`, `ubfx #0x1a,#6` to get **EC**: `EC==0x15` (SVC from AArch64) → SVC path; `EC==0x7` (FP/SIMD trap) → `0x86542834`; else fault `0x865423e0` |
 | SVC dispatch | `0x86542200` (via literal `[0x86541448]`) | saves the full S-EL0 context (`x3..x30`, `SP_EL0`, `ELR_EL1`, `SPSR_EL1`) into the per-core context block topped at `0x86602d9c`; switches to kernel stack `0x866030b8`; if `x0 != [0x866030bc]` calls context-switch `0x8658cf04`; rebuilds `DAIF` from `SPSR`; `blr` through literal `[0x865424b0]` |
-| Syscall handler | `0x86584d88` (via `[0x865424b0]`) | `w0` = syscall selector (→ `w19`), `w1` = arg (→ `w20`); builds a small on-stack descriptor holding two helper fn-ptrs (`0x865422bc`, `0x865422f4`), `blr`s the first, then dispatches on the selector |
+| Wrapper | `0x86584d88` (via `[0x865424b0]`) | `w0` = syscall selector (→ `w19`), `w1` = arg (→ `w20`); handles two **control** selectors inline (`-0xff` / `-0x100`, via `cmn`) and routes every other selector to the real dispatcher with `w0` = selector, `x1` = pointer to the saved S-EL0 arg block (`sp+0x18`) |
+| Syscall dispatcher | `0x86582c70` (`w0`=selector, `x1`=arg block → `x19`) | two **bounds-checked** jump tables (below); out-of-range → error `0x86582d48` |
 
 So a trusted app in S-EL0 reaches the QSEE kernel by `svc`, with the **syscall number in `x0`**
-and arguments following. The handler `0x86584d88` dispatches partly by comparing the selector
-against special (negative-encoded) values — e.g. `cmn w19,#0xff` / `cmn w19,#0x100` — rather
-than a single flat jump table, so the full selector map must be recovered by following those
-branches.
+(negative-encoded) and arguments in the saved register block, which the dispatcher hands to each
+handler as `x19`; handlers read their arguments as `[x19]`, `[x19+8]`, ….
+
+### The QSEE syscall table
+
+`0x86582c70` splits the selector into two ranges and indexes a jump table in each, both with an
+explicit unsigned bound (so the dispatch itself is **not** an out-of-bounds-index primitive):
+
+```
+cmn  w0, #0x7a          ; selector vs -0x7a
+b.gt <table 2>          ; selector >= -0x79  → table 2
+; table 1: selector <= -0x7a
+add  w11, w0, #0xfc     ; idx = selector + 0xfc
+cmp  w11, #0xa ; b.hi error      ; bound [0,0xa]  (11 entries)
+ldr  x14, [0x865e9e80, w11, lsl #3] ; br x14
+; table 2:
+add  w10, w0, #0x79     ; idx = selector + 0x79
+cmp  w10, #0x78 ; b.hi error     ; bound [0,0x78] (121 entries)
+ldr  x15, [0x865e9ab8, w10, lsl #3] ; br x15
+```
+
+- **Table 1** — base `0x865e9e80`, 11 entries, selector `= idx - 0xfc` (selectors `-0xfc..-0xf2`,
+  i.e. `0xffffff05..0xffffff0e`). All 11 are real handlers (`0x86582d70`, `…d7c`, `…d8c`, `…d9c`,
+  `…dbc`, `…dc8`, `…dd8`, `…e14`, `…e34`, `…e64`, plus the inline `0x86582cd0` for `-0xfc`).
+- **Table 2** — base `0x865e9ab8`, 121 entries, selector `= idx - 0x79` (selectors `-0x79..-1`,
+  i.e. `0xffffff87..0xffffffff`). 62 entries are real handlers; the other 59 point at the common
+  error stub `0x86582d48`. The live selectors span `-121..-1` sparsely (e.g. `-1`→`0x86583b98`,
+  `-2`→`0x86583b84`, `-30`→`0x86583a2c`, `-50`→`0x8658466c`, `-121`→`0x86582d04`).
+
+Net: **~73 real QSEE syscall handlers** (62 + 11), each reading TA-controlled arguments from the
+`x19` block. That is the concrete S-EL0→S-EL1 attack surface to audit.
 
 > [!caution]
-> **This is a surface map, not a finding.** No syscall has been audited yet. The point worth
-> the next session: enumerate the selectors `0x86584d88` accepts and, for each, check how `x1…`
-> arguments (pointers/lengths handed from S-EL0) are validated before use — the historical QSEE
-> bug class. The context-switch helper `0x8658cf04` and the per-TA context block at `0x86602d9c`
-> are the state to understand first. Nothing here is a vulnerability until a specific syscall is
-> shown to mishandle a caller argument.
+> **This is a surface map, not a finding.** The dispatch is bounds-checked, so the tables
+> themselves are not the bug. No individual syscall has been audited. The point worth the next
+> session: walk the ~73 handlers and, for each, check how the `[x19+…]` arguments (pointers,
+> lengths, handles handed from S-EL0) are validated before use — the historical QSEE bug class.
+> The context-switch helper `0x8658cf04` and the per-TA context block at `0x86602d9c` are the
+> state to understand first. Nothing here is a vulnerability until a specific syscall is shown to
+> mishandle a caller argument.
 
 > [!note]
 > The harness can reach this body: `tz_lift.py --into-qsee` already runs QSEE cold-init past the

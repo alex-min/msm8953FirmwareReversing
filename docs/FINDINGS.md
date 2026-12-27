@@ -2563,8 +2563,10 @@ returning misleading success.
       table (`0x86500000`) is now exhausted (all benign). The richer, un-audited surface is the
       **secure-EL0 → QSEE syscall boundary**: the entry chain is mapped in
       [[QSEE S-EL1 syscall dispatch (the S-EL0 trusted-app boundary)]] (`VBAR_EL1=0x86541000` →
-      sync `0x86541400` → svc_dispatch `0x86542200` → handler `0x86584d88`, syscall # in `x0`).
-      Next: enumerate the selectors `0x86584d88` accepts and audit per-syscall argument
+      sync `0x86541400` → svc_dispatch `0x86542200` → wrapper `0x86584d88` → dispatcher
+      `0x86582c70`, syscall # in `x0`). The table is now enumerated: two bounds-checked jump
+      tables (`0x865e9e80` ×11, `0x865e9ab8` ×121) giving **~73 real handlers**, each reading TA
+      args from the `x19` block. Next: walk those handlers and audit per-syscall argument
       validation (the historical QSEE bug class). Drivable in the lift via `--into-qsee` plus a
       crafted S-EL0 context, the EL3 `--audit-dispatch` technique one EL down.
 - [~] Audit every handler that touches `[x20 + N]` for anything beyond
