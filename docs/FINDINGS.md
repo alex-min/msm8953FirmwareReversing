@@ -2240,6 +2240,40 @@ empty, `+0xb4` reads ready. TX bytes are discarded (`PBL_UART_TRACE=1` logs them
 > (`spmi@200f000` in the DT; SBL1 looks up `pmic_arb_base_addr` from config). `pbl_smoke.py`
 > still reaches the SBL1 entry on both boot paths — no regression.
 
+### SPMI PMIC-arbiter investigation
+
+~research #sbl1 #spmi #pmic #harness
+
+Tracing the `SPMI bus busy` fatal from the UART boot log, over a `--max-map 0` run to the
+`0x002244dc` park. Scratchpad probes: `spmi_probe2.py` (access histogram), `spmi_pin.py`
+(decision-point reads), `spmi_stack.py` / `spmi_caller.py` (call stacks), `spmi_tryfn.py`,
+`spmi_ramdump.py`.
+
+**Register map (SBL1 arbiter base = `0x02000000`, a unified base; cf. DT `spmi@200f000`
+core `0x0200f000` / cnfg `0x0200a000` / chnls `0x02400000` / obsrvr `0x02c00000`):**
+
+| What | Addr / offset | Code | Meaning |
+|---|---|---|---|
+| channel-busy poll | `0x02c0_8008` + ch, stride `0x8000` | `0x08017c6c` `and #1; cbz` | bit0 **clear** = idle (zero-backed passes) |
+| transaction STATUS | per-ch/ee, obsrvr/chnls + `0x8` | `0x0804e55c` | bit0 DONE, 1 FAILURE, 2 DENIED, 3 DROPPED |
+| arbiter status | `0x0200a028` | `0x0804e5da` `tst #1` | bit0: set→code 2, clear→code 8 (busy) |
+| diag capture | `0x0200b000`,`0x0200a02c`,`0x0200a028` | `0x08017db4` | logged with the error (8× = one per retry) |
+
+**Flow:** `pm_device_init` issues PMIC-arbiter transactions; the busy decision returns **error
+code 8** ("bus busy"), is reported by the SPMI error reporter `0x08018a40` (adjacent to the
+`SPMI Fatal:` strings) via a thunk at `0x0802de00`, retried 8× (each retry captures the diag
+registers via `0x08017db4`), then aborts into `boot_error_handler.c:555`.
+
+**Why the model is not yet buildable (honest blocker):** the transaction/decision code runs from
+**runtime-relocated RAM at `0x0806cxxx`** which the error path **scrubs to zero** before the park
+(an `0x0806ce90..` dump at the park is all `0x0000`), and the static image has nothing at that VA
+(`unmapped`). `0x0804e55c`'s STATUS read did not fire in the captured window, so the exact
+status register + required bit for *this* `pm_device_init` path is not pinned. Capture it live —
+hook first-exec in `0x0806c000..0x0806d000` and dump the RAM code at that moment — before writing
+`harness/pbl/spmi.py`. Then the PM8953 PMIC register responses behind the arbiter are a further,
+device-specific surface. No STATUS/response value is guessed here (no-ducktaping): the model waits
+on the live RAM trace.
+
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
 > [!success]
@@ -2668,16 +2702,31 @@ returning misleading success.
       path; SBL1 now runs ~530k instructions past the wall, drains 1110 console bytes, and parks
       at `0x002244dc` (next frontier below). SBL1 runs need `--max-map 0` (its memory init touches
       >256 pages).
-- [ ] **SBL1 next frontier — model the SPMI PMIC arbiter (and PM8953 behind it).** The
+- [~] **SBL1 next frontier — the SPMI PMIC arbiter (investigated; model not yet buildable).** The
       `0x002244dc` self-loop is SBL1's `boot_error_handler` (`boot_error_handler.c:555`, error
       code 8), reached because `pm_device_init` logs `SPMI Fatal: SPMI bus busy` ×8 then aborts
-      (see the UART boot-log success block). The SPMI PMIC arbiter (`spmi@200f000`, regions
-      core `0x0200f000` / cnfg `0x0200a000` / chnls `0x02400000` / obsrvr `0x02c00000`) is
-      unmodelled, so the arbiter busy/status poll never clears. Next: find SBL1's arbiter
-      busy-check register (the `SPMI bus busy` string is at VA `0x0802de8c`; the base comes from
-      the `pmic_arb_base_addr` config), model the arbiter to report the bus ready and acknowledge
-      channel transactions, then expect to model enough of the PM8953 PMIC that `pm_device_init`
-      completes. This is a multi-peripheral effort (arbiter + PMIC register responses).
+      (see the UART boot-log success block). See [[SPMI PMIC-arbiter investigation]] for the full
+      trace. What is pinned (all dynamic, `--max-map 0` run to the park):
+      - SBL1's arbiter base is a **unified `0x02000000`** (DT `spmi@200f000`; regions reached as
+        `+0xa000` cnfg, `+0x400000` chnls, `+0xc00000` obsrvr).
+      - The transaction wait `0x0804e55c` decodes a STATUS register with bits **DONE=0, FAILURE=1,
+        DENIED=2, DROPPED=3**; its timeout fallthrough returns **error code 8** = "bus busy"
+        (checks `0x0200a028` bit0 on the way: set→code 2, clear→code 8).
+      - The channel-busy poll `0x08017c6c` reads `0x02c0_8008`-stride-`0x8000` and treats bit0
+        **clear** as idle — zero-backed memory already passes it.
+      - The busy path captures diagnostics (`0x08017db4`: reads `0x0200b000`, `0x0200a02c`,
+        `0x0200a028`, 8× — once per retry) via a thunk at `0x0802de00`, through the SPMI error
+        reporter `0x08018a40` (next to the `SPMI Fatal:` strings).
+      - **Blocker:** the actual transaction/decision code runs from **runtime-relocated RAM
+        (`0x0806cxxx`)** that the error path scrubs to zero before the park, and `0x0804e55c`'s
+        STATUS read never fired in the captured window — so the exact busy register/bit for *this*
+        `pm_device_init` path is not yet pinned. It must be captured live (hook first-exec in
+        `0x0806c000..0x0806d000` and dump the RAM code then), not statically or at the park.
+      - Even once the arbiter is modelled, `pm_device_init` then reads **PM8953 PMIC** registers
+        (chip id/revision, straps, regulator config) whose values steer the boot — a large
+        device-specific surface. A guessed STATUS/response value is forbidden (no-ducktaping); the
+        model needs the live RAM trace first. This is a genuine multi-session, multi-peripheral
+        effort (arbiter + PM8953), not a quick model.
 - [x] **Workable harness task 2 (done):** exercise handlers *after* EL3 cold-init.
       `tz_lift.py --audit-dispatch-warm` runs cold-init to the S-EL1 handoff before each
       handler; result matches the cold sweep and still shows no write through a caller
