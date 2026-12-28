@@ -2467,16 +2467,34 @@ The loop ran six registering iterations landing in slots `1..6`; the `r5=0` iter
 register (its ID-block read did not present TYPE `0x51` to the loop), so slot 0 keeps the memset
 `0xffffffff`. The gate flag `0x0805f1f8 = 1` (fine; not the cause).
 
+**Why `r5=0` is skipped — pinned (`--trace-range 0x080419fa:0x08041a14`).** Per registration
+iteration the loop reads an ID block and checks the TYPE byte against `0x51` at `0x08041a10`:
+
+| `r5` | ID-block addr read (`r1`) | TYPE byte (`r0` @ `0x08041a10`) | registered? |
+|---|---|---|---|
+| 0 | **`0x0000`** | **`0x00`** | no → slot 0 stays `0xffffffff` |
+| 1..6 | `0x0102` | `0x51` | yes → slots 1..6 = `{2,4,6,8,0xa,0xc}` |
+
+So the `r5=0` iteration reads peripheral address **`0x0000`** (periph 0, reg 0), which the PM8953
+model answers with `0` (no `REGS` entry — it keys reads by the 16-bit addr and holds `0x0102`,
+`0x0804` only). TYPE `0x00 != 0x51`, so id 0 is not registered. The six later iterations all read
+`0x0102` (the model returns TYPE `0x51` regardless of SID), so they register into slots 1..6.
+
 > [!caution]
-> **Open — next step.** Two possibilities, not yet decided from the binary: (a) id 0's resource
-> genuinely maps to a peripheral absent on this device, in which case the real firmware also skips
-> it and the `0xe` from `0x0803e46c(id=0)` is *tolerated* somewhere the harness diverges (the
-> top-level check would then be reading a different return) — needs the `0x08041804` caller traced
-> to see how `0xe` becomes fatal; or (b) the PM8953 read model should answer the `r5=0`
-> ID-block read with TYPE `0x51` so slot 0 registers, matching a device that enumerates that
-> peripheral. Resolving which requires pinning the exact `periph:reg` address the `r5=0` iteration
-> reads (the model keys reads by the 16-bit addr and currently answers `0x0102` only). **No model
-> change made** — this is a localized reversing task, per the no-ducktaping rule.
+> **Open — next step. Most likely a harness model gap, pending one device fact.** The distinguishing
+> datum is *what TYPE periph 0 (`addr 0x0000`) reports on the real phone*:
+> - If it is `0x51`, the real SBL1 registers id 0, `pm_device_init` completes, and the harness just
+>   needs a `REGS` entry for `0x0000` (evidence-backed from the device, not guessed) — **(a)**.
+> - If periph 0 is genuinely absent / a different type, the real firmware also skips id 0 and the
+>   `0xe` from `0x0803e46c(id=0)` must be *tolerated* on-device — meaning the harness diverges
+>   elsewhere, and the fix is not in the PMIC model — **(b)**.
+>
+> The real SBL1 UART boot log (does `pm_device_init` finish?) and the live kernel PMIC/SPMI map
+> (is periph 0 present, and its TYPE?) settle it — both are requested in `../for-maintainer.md`
+> (items 1 and 2). The caller of the resource-setup (`0x08041804`) is reached via a pointer/boot
+> table, not a static `bl`, so how `0xe` turns fatal is best confirmed dynamically alongside the
+> device data. **No model change made** — per the no-ducktaping rule, a `0x0000` answer must come
+> from the device, not a guess.
 
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
