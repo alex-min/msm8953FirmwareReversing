@@ -176,14 +176,19 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   investigation".
 - PM8953 PMIC read data is modelled incrementally (`pbl/pm8953.py`): the arbiter model returns 0
   for read data, so `pm_device_init`'s resource registration (`0x080419c0`) finds nothing and
-  SBL1 parks at a failed resource-table lookup (`0x0803c774`, table `0x0806cf28` all `0xffffffff`).
-  The registration registers a resource only when a peripheral's **PERPH_TYPE (reg 0x04) == 0x51**
-  (`cmp r0,#0x51` at `0x08041a10` — the firmware's literal, not a guess). The model decodes the
-  arbiter CMD written to each observer block `+0` (v2 fmt `opc<<27|(addr&0xff)<<4|bc`) and, for a
-  read of reg `0x02` (the ID block), seeds that block's `RDATA0` (`+0x18`) with `PERPH_TYPE=0x51`
-  (`PBL_PM8953_TYPE`/`PBL_PM8953_TRACE`). That fires the registration, fills `0x0806cf28`, and SBL1
-  advances to the **next** resource lookup `0x0803e3b8` (PMIC init is a cascade; no `pbl_smoke`
-  regression). See FINDINGS "SPMI PMIC-arbiter investigation".
+  SBL1 parks in `boot_error_handler`. SBL1 reads PMIC registers through two helpers that carry the
+  full `periph:reg` address (the v2 arbiter CMD holds only the register byte): `0x0803baa8(sid,
+  addr, len, outbuf=r3)` and `0x0803ba68(sid, addr, outbuf=r2, _)`. The periph/APID map lives in
+  arbiter config SBL1 programs at runtime, so instead of seeding RDATA the model records the
+  output pointer at each helper's **entry** and, at the helper's **return epilogue** (`0x0803ba82`
+  / `0x0803bac2`), overwrites that buffer with the mapped value and forces `r0=0`. **No PC
+  redirection** — that is unreliable under this Unicorn build (it broke the boot after one read);
+  the helper runs and only its result is corrected. `REGS` is keyed by the 16-bit addr, each entry
+  from SBL1's own compare: `0x0102` (periph1 ID block) → PERPH_TYPE byte `0x51` (`cmp r0,#0x51` at
+  `0x08041a10`), `0x0804` (periph8 reg4) → `1` (`cmp r0,#1` at `0x0803e3c2`). Unmapped reads return
+  0 so each new wall surfaces as the boot advances (`PBL_PM8953_TYPE`/`PBL_PM8953_TRACE`; no
+  `pbl_smoke` regression). PMIC init is a long cascade. See FINDINGS "SPMI PMIC-arbiter
+  investigation".
 - `ctx+0x38` is the PBL's **MMU-active guard**, not a fatal flag: set by `0x1107c0`
   after MMU enable, cleared by `0x110840` after disable, read at `0x1105b0` to skip
   re-enabling. It does not trigger hangs — in the `0x103e8c` crash arm it only adds a

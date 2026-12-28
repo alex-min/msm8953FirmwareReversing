@@ -2377,15 +2377,19 @@ indirectly (function pointer).
 >
 > It then hits the **next** resource lookup — `0x0803e3b8` returns error `0x16` (→ `0x2c`) — so
 > PMIC init is a **cascade of resource tables**, each gated on its own PMIC read/registration.
-> A faithful fix is a stateful PM8953 model that decodes the arbiter command word and returns the
-> right register value in RDATA0. **Built** as `harness/pbl/pm8953.py`: it decodes the CMD written
-> to each observer block `+0` and, for a read of reg `0x02` (the ID block), seeds that block's
-> `RDATA0` (`+0x18`) with `PERPH_TYPE = 0x51` (the firmware's own literal — it answers only the
-> reg-0x02 ID-block read SBL1 gates on, not every read, so it is not a blanket hack). With it the
-> registration fires (`pm8953: 6 ID-block reads answered`), `0x0806cf28` fills with valid ids, and
-> SBL1 advances to the **next** resource lookup `0x0803e3b8` — `pbl_smoke` still passes both paths.
-> PMIC init is a cascade, so each further wall needs its own firmware-sourced answer added to the
-> model; that incremental extension is the ongoing frontier.
+> A faithful fix is a stateful PM8953 model that returns the right register value. **Built** as
+> `harness/pbl/pm8953.py`. SBL1 reads PMIC registers through two helpers that carry the full
+> `periph:reg` address (`0x0803baa8(sid,addr,len,outbuf)`, `0x0803ba68(sid,addr,outbuf)`); the v2
+> arbiter CMD holds only the register byte, so the model intercepts the *helpers* instead of the
+> arbiter: it records the output pointer at each helper's entry and, at the helper's return
+> epilogue (`0x0803ba82`/`0x0803bac2`), overwrites that buffer with the mapped value and forces
+> `r0=0` (no PC redirection — unreliable under this Unicorn build; it broke the boot after one
+> read). `REGS` is keyed by addr, each entry from SBL1's own compare: `0x0102` (periph1 ID block)
+> → PERPH_TYPE `0x51`, `0x0804` (periph8 reg4) → `1`. With these, SBL1 clears the resource-table
+> wall and the periph8 `cmp r0,#1` wall, reading on through periph8 regs `0x01`/`0x0a`; `pbl_smoke`
+> still passes both paths. PMIC init is a long cascade — each further wall surfaces as an unmapped
+> read returning 0, resolved by finding SBL1's compare and adding one `REGS` entry. That
+> incremental extension is the ongoing frontier toward a full SBL1 boot.
 
 How the status register was found (the trail that resolved it): a range-limited PC-ring trace
 (hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the
