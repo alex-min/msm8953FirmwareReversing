@@ -2278,11 +2278,15 @@ paths (no regression). Inference marked in the file: transactions never FAILURE/
 (bits 1..3 clear); overridable via `PBL_SPMI_STATUS`.
 
 **Next wall — the PM8953 PMIC read data.** With the arbiter satisfied, `pm_device_init` still
-aborts into `boot_error_handler.c:555` with a bare `Error code 8` (no `SPMI bus busy` prefix now) —
-the model returns `0` for PMIC *read-data* registers, so a downstream PMIC check (chip id /
-revision / strap) most likely fails. Pinning that exact check and modelling PM8953 register
-responses is the next step; it is a device-specific surface. No PMIC value is guessed
-(no-ducktaping); the PM8953 model waits on pinning that check.
+aborts into `boot_error_handler.c:555` with a bare `Error code 8` (no `SPMI bus busy` prefix now).
+SBL1's read transactions fetch the PMIC register value from the **obsrvr channel block `+0x18`
+(RDATA)** via the copy primitive `0x08046044` (`ldr r0,[block+0x18]` at `0x0804605c`, then copies
+up to 4 bytes to the caller) — only 7 such reads happen, one per enumerated channel, all returning
+`0` because the model zero-backs RDATA. A downstream PMIC check (chip id / revision / strap = 0 →
+invalid) then fails. Next step: decode the PPID each read command carries (the command word SBL1
+writes to the chnls block `+0`), find which PM8953 register and expected value `pm_device_init`
+requires, and return it from RDATA. That is the device-specific PM8953 surface. No PMIC value is
+guessed (no-ducktaping); the PM8953 model waits on pinning the required register/value.
 
 How the status register was found (the trail that resolved it): a range-limited PC-ring trace
 (hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the
