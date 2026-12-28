@@ -2634,9 +2634,16 @@ returning misleading success.
         and every non-constant (caller-derived) size belongs to a validate-then-`return-error`
         handler that never copies. No handler gates a caller length then copies a different count.
         See [[The gate-size audit closes the size-mismatch class]].
-      - [ ] **Still open:** the continuation-reread / TOCTOU walk (little surface left given the
-        fixed-size-real-work vs. caller-size-but-no-copy split), and a live current-task object so
-        `--audit-syscalls` exercises the post-gate copy paths.
+      - [x] **TOCTOU + continuation-reread — closed.** The dispatcher's single caller
+        (`0x8658501c`) sets the arg pointer to an S-EL1 stack buffer (`add x1, sp, #0x18`) that the
+        wrapper fills via the copy loop `0x865422bc` (29 words from the saved S-EL0 context at
+        `0x86602c9c`). So the arg block handlers read is an immutable S-EL1 snapshot: S-EL0 cannot
+        swap a validated pointer before use, and a continuation re-reading `[x19+N]` re-reads the
+        same word. See [[The arg block is an S-EL1 snapshot: TOCTOU and continuation-reread closed]].
+      - [ ] **Still open (narrowed):** a double-fetch of *validated-buffer contents* (not the arg
+        block) — a handler reading a length/type from a validated S-EL0 buffer twice while another
+        core mutates it; small surface given the fixed-size-copy result. Plus a live current-task
+        object so `--audit-syscalls` exercises the post-gate copy paths.
 - [~] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. **Dynamic whole-table pass done** (`tz_lift.py
       --audit-dispatch`, see

@@ -316,11 +316,13 @@ handler was found to deref a raw TA pointer.
 > found no handler dereferencing a raw TA value without validation. That still leaves the deeper
 > residual targets, which the first pass does not reach: (1) the **shared continuation routines**
 > each handler tail-branches into after its gate — do they re-read an *unvalidated* `[x19+…]`
-> field, or only use the gated pointer? (2) **size mismatch** — a handler validating `N` bytes
-> then a continuation reading/writing more — *see "The gate-size audit closes the size-mismatch
-> class" below: checked and closed*; (3) **TOCTOU** — validate, then re-read or TA-remap
-> before use; (4) a full callee-side audit of the ~25 gate-less handlers' 64-bit-arg paths (two
-> sampled, both safe). Nothing here is a vulnerability until a specific handler is shown to
+> field, or only use the gated pointer? — *closed, see "The arg block is an S-EL1 snapshot" below*;
+> (2) **size mismatch** — a handler validating `N` bytes then a continuation reading/writing more —
+> *closed, see "The gate-size audit closes the size-mismatch class" below*; (3) **TOCTOU** —
+> validate, then re-read or TA-remap before use — *closed by the same snapshot (1) relies on*;
+> (4) a full callee-side audit of the ~25 gate-less handlers' 64-bit-arg paths (two
+> sampled, both safe). The one class still genuinely open is a **double-fetch of validated-buffer
+> contents** (narrowed below). Nothing here is a vulnerability until a specific handler is shown to
 > mishandle a caller argument.
 
 ### The gate-size audit closes the size-mismatch class
@@ -370,6 +372,34 @@ no arg are the log-and-return / tiny stubs (`−50 → 0x8658466c`, `−1/−2/�
 > *before* the gate) but cannot exercise the post-gate copy bodies; the size-mismatch / TOCTOU
 > residuals above still need the static continuation walk. Establishing a live current-task
 > object so gated bodies run is the next harness step.
+
+### The arg block is an S-EL1 snapshot: TOCTOU and continuation-reread closed
+
+Residuals (1) continuation re-read and (3) TOCTOU both hinge on one question: is the `x19` arg
+block handlers read **live S-EL0 (caller) memory**, or an **S-EL1 copy**? The dispatcher has a
+single caller, `0x8658501c`, and it sets the arg pointer with `add x1, sp, #0x18` — an **S-EL1
+stack buffer**. The wrapper `0x86584d88` fills that buffer before dispatch: it calls the copy loop
+`0x865422bc` with `x0 = sp+0x18`, `w1 = 0x1d`, which copies **29 words** from a fixed TZ-side
+staging region (`*(0x865424b8) = 0x86602c9c`, the saved S-EL0 register context) into the stack
+buffer, one `ldr`/`str` pair per word.
+
+So the syscall arguments are a one-time **immutable snapshot** taken into S-EL1 memory at dispatch.
+Consequences:
+
+- **TOCTOU (3) closed.** A handler that validates a pointer arg through the gate and later
+  dereferences it reads that pointer from the S-EL1 snapshot, not from caller memory — S-EL0
+  cannot swap the pointer value between the check and the use.
+- **Continuation re-read (1) closed.** A continuation re-reading `[x19+N]` re-reads the same
+  snapshot word; there is no "unvalidated field that changed since the gate."
+
+> [!caution]
+> One narrower class remains and is **not** closed by the snapshot: a **double-fetch of the
+> pointed-to buffer contents** — a handler that reads a length/type from a *validated S-EL0
+> buffer*, then re-reads the same buffer and acts on the second value, while another S-EL0 core
+> mutates it. The snapshot protects the argument words, not the data they point at. The surface is
+> small given the size-mismatch result (real-work handlers copy fixed, gate-proven extents; the
+> caller-length handlers do not copy), but a per-handler double-fetch pass over the buffers the
+> gated handlers *do* read is the honest remaining check.
 
 ## Structural notes
 
