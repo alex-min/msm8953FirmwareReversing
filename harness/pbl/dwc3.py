@@ -218,6 +218,19 @@ class Dwc3(Model):
         # value: 0x1137bc rejects anything above 4 with pbl_usb.c code 0x81.
         uc.mem_write(self.base + DSTS, struct.pack("<I", self.speed & 7))
 
+    @property
+    def pending(self):
+        # True whenever before_instruction has work: a host to pump every
+        # boundary, or any fixup staged by a hook. Mirrors the branches below.
+        return (
+            self.host is not None
+            or self._ack_pending
+            or self._cmdact is not None
+            or self._pending_signal is not None
+            or bool(self._deferred)
+            or (self._pending_setup and self.auto_setup and not self._setup_sent)
+        )
+
     def before_instruction(self, uc):
         if self._ack_pending:
             # The guest's GEVNTCOUNT store has landed; put the model's count

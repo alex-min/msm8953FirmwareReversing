@@ -185,6 +185,7 @@ class ClockController(Model):
             self.hits[address] = self.hits.get(address, 0) + 1
             self._trace.append((address, value))
             self._pending.add(address)
+            self.pending = True
         elif address in self.enable_map:
             # A shared enable register: settle every status register it feeds.
             # This hook runs before the store lands, so defer to the next
@@ -193,6 +194,7 @@ class ClockController(Model):
             self._trace.append((address, value))
             for halt, _mask in self.enable_map[address]:
                 self._pending.add(halt)
+            self.pending = True
 
     def _on_read(self, uc, access, address, size, value, _user):
         # Repair lazily too, in case a word was seeded or poked from the host.
@@ -209,6 +211,7 @@ class ClockController(Model):
         for a in self._pending:
             self.settle(uc, a)
         self._pending.clear()
+        self.pending = False
 
     def describe(self):
         for addr in sorted(self.hits):

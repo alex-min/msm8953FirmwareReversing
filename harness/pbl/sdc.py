@@ -233,11 +233,13 @@ class SdcController(Model):
 
     def _on_write(self, uc, access, address, size, value, _user):
         self._present = True
+        self.pending = True  # latched: the controller settles at every boundary now
         if size == 4:
             self._pending_writes.append((address - self.base, value & 0xFFFFFFFF))
 
     def _on_read(self, uc, access, address, size, value, _user):
         self._present = True
+        self.pending = True
         off = address - self.base
         if off == R_RESP0:
             self._resp_reads += 1

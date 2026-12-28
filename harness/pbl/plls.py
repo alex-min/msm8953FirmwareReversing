@@ -129,12 +129,14 @@ class AlphaPlls(Model):
             for pll, (_, enable_address, _) in self.plls.items():
                 if enable_address == address:
                     self._dirty.add(pll)
+            self.pending = True
             return
         for pll in self.plls:
             if address == pll + STATUS_OFF:
                 self.shadow[pll] = value & 0xFFFFFFFF
                 self.hits[pll] = self.hits.get(pll, 0) + 1
                 self._dirty.add(pll)
+                self.pending = True
                 return
 
     def install(self, uc):
@@ -146,6 +148,9 @@ class AlphaPlls(Model):
         for pll in list(self._dirty):
             if self.settle(uc, pll):
                 self._dirty.discard(pll)
+        # settle() returns False while a register is still unmapped; keep the
+        # boundary callback armed until every dirty PLL has actually settled.
+        self.pending = bool(self._dirty)
 
     def describe(self):
         for addr in sorted(self.hits):

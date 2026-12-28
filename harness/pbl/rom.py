@@ -52,6 +52,7 @@ class RomGuard(Model):
             if base <= address < base + ROM_SIZE:
                 self.hits[address] = self.hits.get(address, 0) + 1
                 self._dirty.add(base)
+                self.pending = True
                 return
 
     def before_instruction(self, uc):
@@ -60,6 +61,7 @@ class RomGuard(Model):
         for base in self._dirty:
             uc.mem_write(base, self.pristine[base])
         self._dirty.clear()
+        self.pending = False
 
     def describe(self):
         for addr in sorted(self.hits):

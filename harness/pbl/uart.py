@@ -65,7 +65,7 @@ class Uart(Model):
         self.base = base
         self.tx = bytearray()      # accumulates a line for the trace
         self.bytes_out = 0
-        self._dirty = True         # seed on the first boundary
+        self.pending = True        # seed on the first boundary
 
     def install(self, uc):
         # The page is pre-mapped via MMIO_PAGES; seed the read-only registers so
@@ -82,7 +82,7 @@ class Uart(Model):
 
     def _on_read(self, uc, access, address, size, value, _user):
         # A read means the UART is live; keep the read-only registers asserted.
-        self._dirty = True
+        self.pending = True
 
     def _on_write(self, uc, access, address, size, value, _user):
         off = address - self.base
@@ -95,14 +95,14 @@ class Uart(Model):
                     import sys
                     sys.stderr.write("UART1: " + self.tx.decode("latin1", "replace"))
                     self.tx.clear()
-        self._dirty = True
+        self.pending = True
 
     def before_instruction(self, uc):
         # Re-assert the read-only registers after any UART activity. The driver
         # never writes +0xDC/+0x4C/+0xB4, so this only runs around real traffic.
-        if self._dirty:
+        if self.pending:
             self._seed(uc)
-            self._dirty = False
+            self.pending = False
 
     def describe(self):
         if self.bytes_out:

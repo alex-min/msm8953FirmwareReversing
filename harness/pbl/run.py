@@ -42,6 +42,7 @@ from .address_map import (
     ROM_TAIL_START,
 )
 from .devices import ACCESS_KIND
+from .model import Model
 from .output import cstr, log
 
 # `until` must differ from the entry PC or Unicorn returns at once. It never
@@ -110,6 +111,12 @@ class Instrumentation:
         self.args = args
         self.state = state
         self.models = list(models)
+        # Only models that actually override before_instruction need a boundary
+        # callback; the rest would just no-op once per guest instruction.
+        self.boundary_models = [
+            m for m in self.models
+            if type(m).before_instruction is not Model.before_instruction
+        ]
         self.md = Cs(CS_ARCH_ARM, CS_MODE_ARM)
         self.md.detail = True
         self.trace_range = self._parse_trace_range(args.trace_range)
@@ -140,6 +147,7 @@ class Instrumentation:
             self.on_unmapped,
         )
         for m in self.models:
+            m.bind_run(self.state)
             m.install(uc)
         if not self.args.no_pbl_log:
             uc.hook_add(UC_HOOK_CODE, self.on_pbl_log, begin=RAM_EVENT_LOG_FN, end=RAM_EVENT_LOG_FN)
@@ -154,8 +162,9 @@ class Instrumentation:
     def on_code(self, uc, address, size, _user):
         st = self.state
         st.n += 1
-        for m in self.models:
-            m.before_instruction(uc)
+        for m in self.boundary_models:
+            if m.pending:
+                m.before_instruction(uc)
         self._note_pc(address)
         self._note_first_leaves(uc, address)
         if self.args.full_trace:
