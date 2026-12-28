@@ -2319,6 +2319,23 @@ indirectly (function pointer).
 > return each peripheral's real TYPE/SUBTYPE at reg 0x04/0x05; the conclusion (device-specific
 > peripheral map needed) is unchanged.
 
+> [!danger]
+> **The ID-block framing is disproven — the error is not gated on RDATA0 content.** An A/B test
+> (`scratchpad/enum_semantics.py`) pre-seeded every obsrvr `RDATA0` to a nonzero ID block
+> (`0x00011063`) and re-booted: *identical* outcome — still exactly **7** `RDATA0` reads, still
+> reaches the `boot_error` park at `0x002244dc`. A nonzero TYPE/SUBTYPE neither changes the read
+> count nor advances SBL1, so `pm_device_init` does **not** branch on the peripheral ID block to
+> produce `Error code 8`. The 7 reads are a fixed probe list, not a content-driven enumeration.
+>
+> Tracing the last PMIC-region PCs before the park (`scratchpad/err8_trace.py`) shows SBL1
+> spinning in a **resource-table lookup** — `0x0803c760` is `table[r1 + r0*12]` (12-byte stride,
+> `add r0,r0,r0,lsl#1; ldr r0,[r1,r0,lsl#2]`), returning `0xffffffff` (not-found), driven from
+> `0x0803e46c` / `0x08041802`. So the real wall is a **failed PMIC resource-table lookup** after
+> the SPMI reads: the table SBL1 consults is empty in the harness. Pinning what populates that
+> table (static config vs a read path the model zeroes) is the actual next step — the PM8953
+> TYPE/SUBTYPE map is necessary but **not sufficient**, and was not the trigger. Device is not
+> attached (`lsusb`: no `05c6:9008`), so the on-device cross-check is unavailable.
+
 How the status register was found (the trail that resolved it): a range-limited PC-ring trace
 (hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the
 **static diagnostics collector `0x0802dd2a`** (copies SPMI state into a report struct, then
@@ -2771,14 +2788,15 @@ returning misleading success.
       seeded to DONE, so SBL1's pre-issue check and completion poll both pass; the 8× `SPMI bus
       busy` retries are gone and `pbl_smoke.py` still reaches the SBL1 entry on both paths. Full
       trace and register map in [[SPMI PMIC-arbiter investigation]].
-- [ ] **SBL1 next frontier — the PM8953 peripheral-type map.** With the arbiter satisfied,
-      `pm_device_init` does PMIC *peripheral enumeration* (opcode-1 READs of reg `0x03` PERPH_TYPE
-      and `0x23` across channels, RDATA at obsrvr block `+0x18`); the model returns `0`, every
-      peripheral looks absent, enumeration finds no PMIC, and it aborts at `boot_error_handler.c
-      :555` (`Error code 8`). To progress, a `PM8953` model behind `spmi.py` must return each
-      peripheral's real type/subtype (hardware descriptors from the PM8953 register map /
-      downstream sources — not guessable from the image). Large, device-specific; see
-      [[SPMI PMIC-arbiter investigation]]. Old framing kept for context:
+- [ ] **SBL1 next frontier — a failed PMIC resource-table lookup (not the type map).** With the
+      arbiter satisfied, `pm_device_init` does 7 fixed `RDATA0` reads then spins in a resource-table
+      lookup `0x0803c760` (`table[r1+r0*12]`) that returns `0xffffffff` (not-found) and aborts at
+      `boot_error_handler.c:555` (`Error code 8`). An A/B test proved the error is **not** gated on
+      the peripheral ID block (nonzero RDATA0 changes nothing), so the earlier "peripheral-type map"
+      framing was wrong — a PM8953 type/subtype map is necessary but not sufficient. The real next
+      step is to pin what populates the empty resource table (static config vs a model-zeroed read
+      path). Device-specific and non-trivial; see [[SPMI PMIC-arbiter investigation]]. Old framing
+      kept for context:
 - [~] **(superseded) model the SPMI PMIC arbiter (and PM8953 behind it).** The
       `0x002244dc` self-loop is SBL1's `boot_error_handler` (`boot_error_handler.c:555`, error
       code 8), reached because `pm_device_init` logs `SPMI Fatal: SPMI bus busy` ×8 then aborts
