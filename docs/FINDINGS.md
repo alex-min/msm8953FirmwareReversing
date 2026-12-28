@@ -2480,21 +2480,32 @@ model answers with `0` (no `REGS` entry — it keys reads by the 16-bit addr and
 `0x0804` only). TYPE `0x00 != 0x51`, so id 0 is not registered. The six later iterations all read
 `0x0102` (the model returns TYPE `0x51` regardless of SID), so they register into slots 1..6.
 
+**A/B test — registering id 0 does NOT fix code 8 (the wall is deeper).** A reversible A/B
+(temporary `REGS[0x0000] = TYPE 0x51`, reverted) was run to test whether the id-0 gap is the whole
+story. Result: `0x0806cf28` filled completely to `{0,2,4,6,8,0xa,0xc}` (id 0 now registered,
+`table[0]=0`), **yet the boot still parks with `Error code 8` right after `pm_device_init, Start`,
+on the identical PC path.** So the id-0 translate failure (`0x16`→`0xe`) is real but is **not** the
+fatal event. The last-40 PCs at the park run through the SPMI write transaction's **error**-diag
+collector `0x0802dd96` (reached inside `0x0802dbd8` when the command primitive `0x08017bd8` returns
+nonzero) before the park — i.e. a PMIC register **write** is failing. The APID lookup `0x08017d54`
+returns `0x1b` ("not enumerated") for peripherals the SPMI enumeration didn't map, and the write
+path (unlike the patched reads) runs the real transaction, so a write to such a peripheral aborts.
+That failure is independent of the id-0 resource entry, which is why seeding it changed nothing.
+
 > [!caution]
-> **Open — next step. Most likely a harness model gap, pending one device fact.** The distinguishing
-> datum is *what TYPE periph 0 (`addr 0x0000`) reports on the real phone*:
-> - If it is `0x51`, the real SBL1 registers id 0, `pm_device_init` completes, and the harness just
->   needs a `REGS` entry for `0x0000` (evidence-backed from the device, not guessed) — **(a)**.
-> - If periph 0 is genuinely absent / a different type, the real firmware also skips id 0 and the
->   `0xe` from `0x0803e46c(id=0)` must be *tolerated* on-device — meaning the harness diverges
->   elsewhere, and the fix is not in the PMIC model — **(b)**.
+> **Open — the real wall is a failing PMIC register write, not the resource table.** Two threads:
+> - **Correct my own earlier lean:** "add a `REGS[0x0000]` entry and the boot advances" is
+>   **disproven** by the A/B above. Do not expect a one-line PMIC-read fix to clear code 8.
+> - **Next concrete step (off-device):** identify which PMIC *write* fatally fails — trace the
+>   `0x08017bd8` call that returns `0x1b` (or whichever nonzero) during `pm_device_init`, and the
+>   `periph:sid` it targets, then check whether that peripheral is in the APID enumeration table
+>   `0x0806d98c`. If the enumeration itself is short in the harness, that is the thing to model;
+>   if the write targets a genuinely-present peripheral, the model must answer its registers.
 >
-> The real SBL1 UART boot log (does `pm_device_init` finish?) and the live kernel PMIC/SPMI map
-> (is periph 0 present, and its TYPE?) settle it — both are requested in `../for-maintainer.md`
-> (items 1 and 2). The caller of the resource-setup (`0x08041804`) is reached via a pointer/boot
-> table, not a static `bl`, so how `0xe` turns fatal is best confirmed dynamically alongside the
-> device data. **No model change made** — per the no-ducktaping rule, a `0x0000` answer must come
-> from the device, not a guess.
+> The device data in `../for-maintainer.md` (items 1–2) still bounds this: the real SBL1 UART log
+> says whether `pm_device_init` completes on hardware at all, and the live PMIC/SPMI map gives the
+> true peripheral/APID set so any model addition is evidence-backed. **No model change made** — per
+> the no-ducktaping rule, register/enumeration values must come from the device, not a guess.
 
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 

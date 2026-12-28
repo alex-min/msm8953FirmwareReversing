@@ -46,8 +46,11 @@ Concretely: the SBL1 registration loop skips resource id 0 because its ID-block 
 **address `0x0000`**, i.e. the *first* peripheral / SID 0) returns a TYPE byte that is not `0x51`
 in the harness, where every other peripheral (`0x0102`) reads `0x51`. So the single fact I most
 need from this dump is: **is there a PMIC peripheral at SID 0 / the first PPID, and what is its
-`PERPH_TYPE` (register `0x04`)?** If it's `0x51`, this is a one-line harness fix; if there's no
-such peripheral, the real firmware skips id 0 too and I'll chase the divergence elsewhere.
+`PERPH_TYPE` (register `0x04`)?** (An off-device A/B test showed that registering id 0 alone does
+*not* clear the error — a later PMIC register *write* to a peripheral the harness hasn't enumerated
+is what actually fails. So this map is less about a quick fix and more about getting the true
+peripheral/APID set so the harness models the right ones. Item 1, the UART log, is still the
+higher-value ask: it tells me whether `pm_device_init` even completes on the real phone.)
 
 **How (as root on the running phone — `sudo su`, password `1`):**
 
