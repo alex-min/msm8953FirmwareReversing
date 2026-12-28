@@ -41,6 +41,68 @@
 #define ARENA_BASE 0x08000000   /* SBL1 load arena; SBL1 entry is 0x08008010 */
 #define ARENA_SIZE 0x00100000
 
+#define MMIO_BASE  0x00000000   /* catch-all peripheral IO, below RAM/ROM */
+#define MMIO_SIZE  0x10000000
+
+/*
+ * Peripheral registers the PBL polls, ported from the Unicorn harness
+ * (harness/pbl/devices.py STUB_OR/STUB_AND, harness/pbl/plls.py lock bits).
+ * Everything else reads back what was last written (a sparse RAM-like store),
+ * mirroring the harness's RAM-backed MMIO; 0 when never written.
+ */
+typedef struct {
+    GHashTable *store;  /* addr -> last value written */
+} Msm8953Mmio;
+
+/* OR-mask forced set on read: a status bit the PBL waits to see SET. */
+static const struct { hwaddr addr; uint32_t mask; } stub_or[] = {
+    { 0x0b12102c, 0x00000004 },  /* timer 0x0b121000: poll +0x2c bit2 set */
+    { 0x000e1140, 0x02000000 },  /* crypto/PRNG status: bit25 ready */
+    { 0x000e1004, 0x00000001 },  /* 0xe1000 mailbox: bit0 RX-ready */
+    { 0x01821000, 0xc0000000 },  /* GPLL0 status: ACTIVE|LOCK (plls.py) */
+};
+
+/* AND-mask forced clear on read: a self-clearing "start/busy" bit. */
+static const struct { hwaddr addr; uint32_t mask; } stub_and[] = {
+    { 0x0b111050, 0x00000001 },  /* APCS cluster apply bit0 (full-init path) */
+    { 0x0b1d1050, 0x00000001 },  /* second APCS cluster frame */
+    { 0x01831018, 0x00000080 },  /* GCC clock-config apply bit7 */
+};
+
+static uint64_t msm8953_mmio_read(void *opaque, hwaddr off, unsigned size)
+{
+    Msm8953Mmio *s = opaque;
+    uint32_t v = GPOINTER_TO_UINT(g_hash_table_lookup(s->store,
+                                  GUINT_TO_POINTER((uint32_t)off)));
+    for (size_t i = 0; i < ARRAY_SIZE(stub_or); i++) {
+        if (stub_or[i].addr == off) {
+            v |= stub_or[i].mask;
+        }
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(stub_and); i++) {
+        if (stub_and[i].addr == off) {
+            v &= ~stub_and[i].mask;
+        }
+    }
+    return v;
+}
+
+static void msm8953_mmio_write(void *opaque, hwaddr off, uint64_t val,
+                               unsigned size)
+{
+    Msm8953Mmio *s = opaque;
+    g_hash_table_insert(s->store, GUINT_TO_POINTER((uint32_t)off),
+                        GUINT_TO_POINTER((uint32_t)val));
+}
+
+static const MemoryRegionOps msm8953_mmio_ops = {
+    .read = msm8953_mmio_read,
+    .write = msm8953_mmio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 static void msm8953_ram(const char *name, hwaddr base, uint64_t size)
 {
     MemoryRegion *mr = g_new(MemoryRegion, 1);
@@ -53,10 +115,19 @@ static void msm8953_init(MachineState *machine)
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *rom = g_new(MemoryRegion, 1);
     MemoryRegion *rom_alias = g_new(MemoryRegion, 1);
+    MemoryRegion *mmio = g_new(MemoryRegion, 1);
+    Msm8953Mmio *mmio_state = g_new0(Msm8953Mmio, 1);
     ARMCPU *cpu;
 
     cpu = ARM_CPU(object_new(machine->cpu_type));
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+
+    /* Catch-all peripheral IO, below the RAM/ROM regions (priority -1): any
+     * access not landing in real memory goes through the register model. */
+    mmio_state->store = g_hash_table_new(NULL, NULL);
+    memory_region_init_io(mmio, NULL, &msm8953_mmio_ops, mmio_state,
+                          "msm8953.mmio", MMIO_SIZE);
+    memory_region_add_subregion_overlap(sysmem, MMIO_BASE, mmio, -1);
 
     /* BootROM: read-only (stores into it are dropped, not faulted -- the real
      * block ignores writes, see harness/pbl/rom.py), mapped at 0x100000 and

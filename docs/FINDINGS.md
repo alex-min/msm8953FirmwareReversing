@@ -2631,6 +2631,43 @@ reaches SBL1 with 7 GOs, and the `STUB_AND`/extra-RCG additions do not perturb i
 **Fuse dump** lives at `dumps/qfprom.bin` (gitignored — device-unique, potential
 keys/serials; never committed).
 
+### QEMU-system bring-up: PBL boots under a custom MSM8953 machine (`2026-12-28`)
+
+~research #qemu #pbl #harness
+
+> [!summary]
+> The emulation is being moved from Unicorn to **qemu-system** (branch `qemu-system`).
+> `qemu-system-aarch64`/`-arm` model real EL3/secure state, cross-EL `eret` and page-table
+> walks that Unicorn cannot; the goal is one backend for PBL, SBL1 and the EL3 TZ firmware.
+> **PBL first** (TZ needs much more MMIO modelling). See [[qemu-system-local-install]] for the
+> no-root install.
+
+**Custom machine `qemu/msm8953.c`** (built by `qemu/build.sh` into a local QEMU v8.2.2 tree,
+run via `harness/qemu_pbl.sh`): a `qemu-system-arm` board (`cortex-a7`) mirroring the Unicorn
+harness memory map — BootROM as ROM at `0x00100000` aliased at `0x0`, OCIMEM/SRAM/RAM, the SBL1
+arena at `0x08000000`. A catch-all IO region under the RAM/ROM replays the harness register
+stubs (`devices.py` `STUB_OR`/`STUB_AND`, `plls.py` GPLL0 lock), backing all other writes so
+reads return what was written (0 otherwise) — the same RAM-backed-MMIO behaviour the Unicorn
+lazy mapper gives.
+
+**Status:** the PBL executes its real hardware-init path under QEMU and reaches (verified via
+`-d in_asm`):
+
+| milestone | PC | reached |
+|-----------|----|---------|
+| reset entry | `0x00100094` | ✓ |
+| bit5 full-init path | `0x00105910` | ✓ |
+| `pbl_ram_init` | `0x001059e0` | ✓ |
+| stage-2 entry | `0x001100a4` | ✓ |
+| MMU/cache disable | `0x00110004` | ✓ |
+
+It then parks in the clock/PLL bring-up (`0x116xxx`, `wait_for_bit` at `0x117310`). **Next walls,
+in order:** (1) a free-running **timer** so `wait_for_bit`'s 1000-tick timeout elapses (port
+`timer.py`); (2) the remaining **clock/PLL** status bits (port `clocks.py`/`plls.py` semantics);
+(3) **crypto** (CE SHA to authenticate SBL1); (4) **SDC** + the SBL1 image to load and jump to
+`0x08008010`. Each is the same port-a-model/clear-a-wall loop, now proven to work in QEMU. The
+Unicorn harness stays on `master` as the reference until the QEMU path matches it.
+
 ### What the PBL actually reads from the fuses (consumption trace, 2026-12-27)
 
 With the real fuses loaded, a read-hook over the whole fuse region `0x000A0000`–`0x000A6FFF`
