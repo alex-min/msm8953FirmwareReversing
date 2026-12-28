@@ -2335,6 +2335,19 @@ indirectly (function pointer).
 > table (static config vs a read path the model zeroes) is the actual next step — the PM8953
 > TYPE/SUBTYPE map is necessary but **not sufficient**, and was not the trigger. Device is not
 > attached (`lsusb`: no `05c6:9008`), so the on-device cross-check is unavailable.
+>
+> The translate helper is `0x0803c774(r0=id, r1=base, r2=out)`: it first reads a **gate flag
+> byte** and, if zero, returns error `0x16` (which `0x0803e46c` converts to `0xe`, cascading to
+> `Error code 8`); for `id<7` it indexes an 8-entry table, for `id==7` returns `base+0xe`. The
+> literal pool gives the two addresses, and both are **outside the file image** (SBL1 RW
+> data / BSS, so zero in the harness):
+> - gate flag byte: **`0x0805f1f8`** (same data region as the SPMI unified-base word
+>   `0x0805f2dc` the arbiter trace found)
+> - translate table base: **`0x0806cf28`**
+>
+> So the precise next-session target is: **find what sets `0x0805f1f8` and fills `0x0806cf28`**
+> during PMIC init — an earlier init step isn't completing in the harness, leaving both zero.
+> This is a localized reversing task, not a guess.
 
 How the status register was found (the trail that resolved it): a range-limited PC-ring trace
 (hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the
