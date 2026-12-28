@@ -2409,6 +2409,75 @@ addresses were **stale stack data**, not executed code — hooks there never fir
 scrubbed to `0x0000` by the park; and an initial pin-probe used slightly-off PCs, so `0x0804e55c`'s
 read looked absent when it is in fact the poll.)
 
+#### Corrected: `Error code 8` is not an SPMI bus timeout — it is a missing resource-id (`2026-12-28`)
+
+~research #sbl1 #spmi #pmic #harness
+
+> [!warning]
+> **The "SPMI completion-poll timeout → `Error code 8`" framing above is disproven for the
+> current (16-PMIC-read) boot state.** With the PM8953 read model answering all 16 reads, the
+> boot still parks at `0x002244dc` logging `Error code 8 at boot_error_handler.c Line 555` — but
+> the SPMI transactions now *complete*. A full-run trace of the completion poll `0x0804e55c`
+> (`--trace-range 0x0804e5aa:0x0804e5ea`) shows **every** poll reads STATUS `= 0x1` (DONE) and
+> returns code `0`; the timeout/`0x0200a028`-bit0 path that yields code 8 is never taken. The
+> APID map `0x0806d98c` is populated (enumeration ran); the `0x1b` ("not enumerated") returns
+> from the APID lookup `0x08017d54` are non-fatal first-tries, each immediately followed by a
+> successful lookup (the driver's multi-region retry). The base global `[0x0805f2dc] = 0x02000000`
+> and chan byte `[0x0806d98c] = 0` are both correct. So the SPMI write path works end to end;
+> `boot_error_handler.c:555` is the **generic top-level check of `pm_device_init`'s return value**,
+> and code 8 is that return, not a bus error.
+
+**The real wall is a single missing PMIC resource-id translation entry.** `pm_device_init`'s
+resource-group setup (`0x08041804`) calls the translate-and-apply wrapper `0x0803e46c` exactly
+twice — once for resource `id=0`, once for `id=1` — and sums the two return codes. The wrapper
+runs the resource-id translate `0x0803c774(id, base=0, out)`, which reads `table[id]` from the
+**resource-id table `0x0806cf28`** (4-byte stride, ids `0..6`) and errors `0x16` if
+`table[id] + base >= 0xe`. A `--peek 0x0806cf28:0x30` at the park shows:
+
+```
+0x0806cf28:  ff ff ff ff  02 00 00 00  04 00 00 00  06 00 00 00   [0]=0xffffffff [1]=2 [2]=4 [3]=6
+0x0806cf38:  08 00 00 00  0a 00 00 00  0c 00 00 00  00 00 00 00   [4]=8 [5]=0xa  [6]=0xc
+```
+
+So ids `1..6` are registered (`table[id] = 2*id`) but **`table[0]` is left `0xffffffff`**.
+`--trace-range 0x0803e47c:0x0803e482` confirms the consequence: `0x0803e46c(id=0)` reads
+`0xffffffff`, translate returns `0x16`, the wrapper returns `0xe`; `0x0803e46c(id=1)` succeeds.
+The `0xe` propagates to the top-level check and parks as code 8.
+
+> [!note]
+> This also **corrects the earlier scratchpad claim** (in the resolved-registration note above)
+> that a TYPE-`0x51` ID block makes `0x0806cf28[0..5]` become `{0,2,4,6,8,0xa}`. In the integrated
+> boot the table is `{0xffffffff,2,4,6,8,0xa,0xc}` for ids `0..6` — id 0 is **not** filled, and the
+> values are shifted up by one slot. The `type51.py` scratchpad test observed a different
+> condition than the live boot produces.
+
+Who fills the table (ground truth from `--watch 0x0806cf28 --watch 0x0806cf2c`):
+
+| Event | PC | Write |
+|---|---|---|
+| memset init (`0x08005c14`, a word-fill memset) | `0x08005c8c` | both slots `<= 0xffffffff` |
+| registration write (id=1 slot) | `0x08041a80` | `0x0806cf2c <= 0x00000002` |
+
+The resource-id table and the descriptor table are **two different tables** (a past note conflated
+them): the registration loop `0x080419c0` writes the **descriptor** table `0x0806ceb8` at
+`0x08041a7a` (`str r2, [0x0806ceb8 + r5*4]`) and the **resource-id** table `0x0806cf28` at
+`0x08041a80` (`str r6, [0x0806cf28 + r5*4]`, where `r6 = 2*r5` is the resource value). It registers
+an entry only when the peripheral's ID-block read returns TYPE `== 0x51` (`0x08041a10 cmp r0,#0x51`).
+The loop ran six registering iterations landing in slots `1..6`; the `r5=0` iteration did **not**
+register (its ID-block read did not present TYPE `0x51` to the loop), so slot 0 keeps the memset
+`0xffffffff`. The gate flag `0x0805f1f8 = 1` (fine; not the cause).
+
+> [!caution]
+> **Open — next step.** Two possibilities, not yet decided from the binary: (a) id 0's resource
+> genuinely maps to a peripheral absent on this device, in which case the real firmware also skips
+> it and the `0xe` from `0x0803e46c(id=0)` is *tolerated* somewhere the harness diverges (the
+> top-level check would then be reading a different return) — needs the `0x08041804` caller traced
+> to see how `0xe` becomes fatal; or (b) the PM8953 read model should answer the `r5=0`
+> ID-block read with TYPE `0x51` so slot 0 registers, matching a device that enumerates that
+> peripheral. Resolving which requires pinning the exact `periph:reg` address the `r5=0` iteration
+> reads (the model keys reads by the 16-bit addr and currently answers `0x0102` only). **No model
+> change made** — this is a localized reversing task, per the no-ducktaping rule.
+
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
 > [!success]
@@ -2906,6 +2975,15 @@ returning misleading success.
       step: model the PM8953 peripheral(s) whose probe writes `< 0xe` into `0x0806cf28[0..1]`.
       Device-specific and non-trivial; see [[SPMI PMIC-arbiter investigation]]. Old framing kept
       for context:
+      - [x] **Refined (`2026-12-28`): the wall is a single missing entry, and it is not an SPMI
+        timeout.** The completion poll `0x0804e55c` succeeds on every call (STATUS DONE) — the
+        "bus busy → code 8" framing is disproven. The resource-id table `0x0806cf28` is in fact
+        populated for ids `1..6` (`= 2*id`) by the registration loop `0x080419c0` (write at
+        `0x08041a80`); only `table[0]` is left `0xffffffff`, so `0x0803e46c(id=0)` fails translate
+        (`0x16` → `0xe`) and that is what `boot_error_handler.c:555` reports as code 8. See
+        [[Corrected: `Error code 8` is not an SPMI bus timeout — it is a missing resource-id (`2026-12-28`)]].
+        Remaining: pin the `periph:reg` the `r5=0` registration read uses (why id 0 is skipped), or
+        trace the `0x08041804` caller to see whether a genuinely-absent id 0 should be tolerated.
 - [~] **(superseded) model the SPMI PMIC arbiter (and PM8953 behind it).** The
       `0x002244dc` self-loop is SBL1's `boot_error_handler` (`boot_error_handler.c:555`, error
       code 8), reached because `pm_device_init` logs `SPMI Fatal: SPMI bus busy` ×8 then aborts
