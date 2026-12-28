@@ -1815,9 +1815,17 @@ of the result.
 > open question, and it decides whether this is a usable primitive or an intra-service
 > mailbox that happens to be reachable.
 
+> [!success]
+> Statically resolved: the doorbell index `FUN_865000d4` is an MPIDR-derived **per-core
+> constant**, so arm and fire happen on the **same core** — no peer CPU is needed, and a single
+> pinned EL1 thread can sequence consumer → producer → consumer. The "intended flow is a peer
+> fills the slot" reading above is therefore wrong. Full analysis, and the remaining consumer
+> preconditions, in [[2. Mailbox doorbell gate — is the primitive usable?]].
+
 > [!caution]
 > **Not yet an exploit.** It requires EL1 code execution to set `x20` and `SP_EL0` before the
-> SMC, and the mailbox gate has not been shown satisfiable from a single thread. What is
+> SMC. The doorbell gate is now *statically* shown same-core (above), but the full consumer
+> branch conditions and the runtime sequencing have not been demonstrated. What is
 > verified is the data flow and the absence of any ownership check on either endpoint.
 
 ## x20 audit: first pass
@@ -2703,6 +2711,49 @@ CPUs, and observe whether `DAT_8650ebb8` gets populated. The gate is
 `DAT_8650d0a9` and then satisfy the producer on the right CPU, or whether it genuinely needs a
 peer. If satisfiable, follow through the consumer at masked FID `0x04000000` and confirm
 `[SP_EL0]` receives the value.
+
+> [!success]
+> **Static resolution (instruction-verified): the gate is same-core, so no peer CPU is
+> required.** `FUN_865000d4` (`0x865000d4`) is `mrs x0, mpidr_el1; ubfx x1,x0,#0,#8;
+> ubfx x0,x0,#8,#8; add x0,x1,x0,lsl#2` — a **stable per-core index** (`aff0 + (aff1<<2)`),
+> constant for a given core across calls. In the producer `ec_21` the gate is
+> `bl 0x865000d4; add x6,x0,#1; ldrb w12,[0x8650d0a9]; cmp x6,x12; b.ne skip` and the consumer
+> arms `DAT_8650d0a9 = FUN_865000d4()+1`. Since the index is identical on repeat calls on one
+> core, the core that arms (consumer, slot empty) also satisfies the producer (`cpuid+1 ==
+> cpuid+1`): a single EL1 thread **pinned to one core** can run consumer → producer → consumer
+> without a peer. The note's "needs a peer CPU" assumption is wrong.
+>
+> Remaining preconditions (so this stays a lead, not an exploit): EL1 execution to set `x20`
+> and `SP_EL0`; the full consumer `FUN_86501b4c` reaches the mailbox branch only past a flag
+> bit (`tbz w19,#0`) and a type check (`w26 & 0xf` in `[8,10]` at `0x86501bc4`), which must be
+> satisfied; the slot sentinel (`DAT_8650ebb8 == 0xdeadbeef`) must hold for the first arm; and
+> the three SMC selectors must be independently invocable. Next: confirm those consumer-branch
+> conditions at instruction level, then (device) drive the sequence on a pinned core and watch
+> `[SP_EL0]`.
+
+> [!success]
+> **Consumer branch now verified at instruction level — the chain is complete.** In the
+> consumer dispatcher the selector is `and w9, [x20], #0x3f00ffff` and the mailbox branch is
+> `cmp w9, #0x04000000` (`0x86501e28`). The sentinel is built inline
+> (`mov w8,#-0x21530000; movk w8,#0xbeef` = `0xdeadbeef` at `0x86501e34`), which is why an
+> immediate scan missed it. Then:
+> - slot `== 0xdeadbeef` (empty): `bl 0x865000d4; add w25,w0,#1; strb w25,[0x8650d0a9]` — arm
+>   doorbell to `cpuid+1` (`0x86501e48`);
+> - slot `!= 0xdeadbeef` (filled): branch to `0x86502078` = `str x11, [x20]` — a **64-bit write**
+>   of the slot (zero-extended from the 32-bit `ldr w11,[0x8650ebb8]`) to `[x20]`, and `x20 = x0
+>   = SP_EL0`, the caller's address.
+>
+> So the whole three-step chain is proven from the binary: (1) consumer, masked FID
+> `0x04000000`, slot empty → arm `cpuid+1`; (2) producer `ec_21` on the same core →
+> `cpuid+1 == cpuid+1` → `[x20_p+8]` (32-bit, caller addr **A**) into the slot; (3) consumer,
+> slot filled → `str` slot to `[SP_EL0]` (caller addr **B**). A and B are independent and
+> caller-chosen; it is single-core. This is an **arbitrary 32-bit read → arbitrary 64-bit write
+> of the result**, reachable by a single EL1 thread pinned to one core. The only unproven links
+> left are device-level: (a) which SMC FID lands in `ec_21` (producer reachability), (b) the
+> boot-time initial value of the `0x8650ebb8` slot (`0xdeadbeef` is the "empty" sentinel; needs
+> confirming it starts there), and (c) nothing resets the slot to `0xdeadbeef` after a drain, so
+> reading a *fresh* address twice may be one-shot until a reset path is found. These are the
+> device tests, not static gaps.
 
 ### 3. Which handset is this, and is there a `hyp` partition?
 
