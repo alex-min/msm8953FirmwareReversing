@@ -76,9 +76,45 @@ branching on its result.
 4. **`oem edl` `0x8f62df08`** — a fastboot→EDL pivot worth cross-referencing with
    `flash_delivery_paths.md`.
 
+## Memory-safety pass — first results
+
+Instruction-level reads of the two prime targets (capstone, A32):
+
+### `flash:` → sparse writer `0x8f632a94` — hardened
+
+`flash:` (`0x8f633c70`) checks a stack cookie and dispatches via `0x8f62aa6c` to `0x8f633310`,
+which reads the download buffer's first word and compares it to the sparse magic **`0xed26ff3a`**
+(built at `0x8f633474`) and to the meta-image magic `0xce1ad63c`; the sparse branch calls the
+writer `0x8f632a94`. That writer is **bounds-checked**, carrying the post-CVE sparse mitigations:
+
+- rejects `size <= 0x1b` (smaller than the 28-byte file header);
+- `total_blks` (hdr `+0xc`) must be nonzero and 4-aligned;
+- `total_blks * block_size` is computed with a **64-bit** `umull` (`0x8f632b0c`) and compared
+  **64-bit** against the partition size (`blo` bail at `0x8f632b18`) — no 32-bit truncation;
+- each chunk header is bounds-checked against an **end-of-buffer pointer** (`data+size`, kept at
+  `[sp,#0x30]`) before it is read (`bhi 0x8f633024` at `0x8f632b64` / `0x8f632b98`);
+- `chunk_sz * block_size` is again a 64-bit `umull` compared 64-bit (`0x8f632bb4`).
+
+No integer-overflow or missing-bound was found in the sparse header/chunk arithmetic. This path
+is **not** a soft target on this build.
+
+### `boot` `0x8f634030` — size-gated; boot-image header arithmetic is the open target
+
+Rejects `size <= 3` (`cmp r6,#3; bhi`), then parses the boot image header from the download
+buffer: `kernel_size = [data+8]`, and computes a load address `base + kernel_size`
+(`add sb, r2, r3` at `0x8f6340f4`, `base` from global `[0x8f6bb094]`). Whether the subsequent
+copy/relocation bounds `kernel_size` / `ramdisk_size` / `second_size` against the load region is
+the classic boot-image overflow question and needs the continuation (past `0x8f6340f4`) read
+against instructions.
+
+> [!caution]
+> The sparse result is a verified negative (hardened). The `boot` header arithmetic is **not yet
+> cleared** — it is the live target for the next pass, along with the `download:` max-size bound
+> and `oem unlock`'s TZ/`scm` interaction.
+
 ## Next steps
 
-- Disassemble `flash:`→sparse (`0x8f633c70`, around the `sparse` strings) and `boot`
-  (`0x8f634030`) header parse, confirming size/overflow checks against instructions.
+- Continue the `boot` handler past `0x8f6340f4`: confirm `kernel/ramdisk/second` size bounds
+  against the load region.
 - Map the `download:` handler's max-size check (the bound on `r2`).
 - Trace `oem unlock` into any `scm`/SMC call to TZ.
