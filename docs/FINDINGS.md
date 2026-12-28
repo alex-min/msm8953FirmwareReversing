@@ -2507,6 +2507,57 @@ That failure is independent of the id-0 resource entry, which is why seeding it 
 > true peripheral/APID set so any model addition is evidence-backed. **No model change made** — per
 > the no-ducktaping rule, register/enumeration values must come from the device, not a guess.
 
+#### ROOT CAUSE: code 8 is a device-config property-handle failure, not the PMIC register layer (`2026-12-28`)
+
+~research #sbl1 #pmic #devcfg #harness
+
+> [!warning]
+> **Reframes everything above about resource-id tables / SPMI registers.** Those observations are
+> factually correct but are **not** the root cause. A full backtrace at the abort (capped the run
+> at the abort instruction, `--peek 0x08057fa0:0x80` on the live stack) recovers the call chain and
+> the abort's own code, and it points somewhere else entirely.
+
+**`code 8` is SBL1's generic abort code, not a PMIC error enum.** `boot_error_handler`
+(`0x08022ce8`, args `r0=file, r1=line, r2=code`) is reached from a hardcoded stub at `0x0801b3f0`
+(`movs r2,#8; movw r1,#0x22b(=555)`), which is itself the target of an **unconditional abort trap**
+`0x08006a94` (`movs r0,#1; b.w 0x0801b3f0`) sitting in SBL1's `svc #0xab` syscall-wrapper table. So
+every failed boot module funnels to "`Error code 8 at boot_error_handler.c Line 555`"; the `8` says
+nothing about *what* failed. (Confirmed by breaking at `0x08022ce8`: `r1=0x22b`, `r2=0x08`,
+`lr=0x0801b3ff`.)
+
+**What actually failed — a config-property handle retrieval.** The abort backtrace runs up through
+the PMIC-init function **`0x080414d8`**, whose body opens device-config nodes via the DALConfig
+property API **`0x0800ec40`** and, on failure, prints:
+
+```
+PMIC:  Initialization failed hProp_target handle retrieval!
+```
+
+The config paths it resolves are literal strings in the image at `0x080415d8+`:
+
+```
+/boot/pmic  /boot/pm8994  /boot/pmd9x45  /boot/pm8916  /boot/pm8909  /boot/pm8950
+/boot/pmi8937  /boot/pmi8940  /boot/pmi8950  /boot/pm8953_pmi8950
+/boot/pm8953_pmi8940  /boot/pm8953_pmi8937
+```
+
+`pm_device_init` detects the PMIC+PMI target (via `0x0803c74c`) and opens the matching
+`/boot/pm8953_pmi*` config node; `0x0800ec40` returns a null handle, so "hProp_target handle
+retrieval" fails and the module aborts. This is **upstream of** the SPMI arbiter, the APID
+enumeration, the resource-id table and the PMIC register reads/writes — all of which the earlier
+sections proved *work*. That is exactly why the resource-id A/B test changed nothing: the boot
+never gets far enough on config for the resource layer to matter.
+
+> [!note]
+> **This is a harness gap, and an off-device one — no maintainer data needed.** The config
+> database SBL1 queries is the **device-config blob (`devcfg`)**, which on hardware is a separate
+> boot image mapped by SBL1's own loader. The harness only places `sbl1.mbn` in eMMC, so the config
+> store is absent and `0x0800ec40` finds no nodes. `dumps/devcfg.mbn` is **already in the repo**.
+> Next step (off-device): determine where SBL1 expects the config blob / how `0x0800ec40`'s backing
+> store is located (`0x0800ec84`, `0x0800f194` are its resolvers), then either map `devcfg.mbn`
+> there or model the DALConfig property handle API. This supersedes the "model the PMIC peripherals"
+> direction for clearing the SBL1 `pm_device_init` wall.
+
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
 > [!success]
@@ -3011,8 +3062,16 @@ returning misleading success.
         `0x08041a80`); only `table[0]` is left `0xffffffff`, so `0x0803e46c(id=0)` fails translate
         (`0x16` → `0xe`) and that is what `boot_error_handler.c:555` reports as code 8. See
         [[Corrected: `Error code 8` is not an SPMI bus timeout — it is a missing resource-id (`2026-12-28`)]].
-        Remaining: pin the `periph:reg` the `r5=0` registration read uses (why id 0 is skipped), or
-        trace the `0x08041804` caller to see whether a genuinely-absent id 0 should be tolerated.
+      - [x] **ROOT CAUSE found (`2026-12-28`) — and it is NOT the resource table either.** An A/B
+        test (seed id 0 → table fully `{0,2,4,6,8,0xa,0xc}`) still parks at code 8, so the resource
+        gap is a red herring too. A full backtrace at the abort shows `code 8` is SBL1's *generic*
+        abort (hardcoded stub `0x0801b3f0` → `boot_error_handler.c:555`), and the real failure is a
+        **device-config property-handle retrieval** in PMIC init `0x080414d8` ("PMIC: Initialization
+        failed hProp_target handle retrieval!", opening `/boot/pm8953_pmi*` via DALConfig
+        `0x0800ec40`). The SPMI/PMIC register layer all works; the boot dies upstream on config. The
+        `devcfg` store isn't mapped in the harness (`dumps/devcfg.mbn` exists but is unused). **Next
+        step (off-device): map/model the DALConfig property store so `0x0800ec40` resolves.** See
+        [[ROOT CAUSE: code 8 is a device-config property-handle failure, not the PMIC register layer (`2026-12-28`)]].
 - [~] **(superseded) model the SPMI PMIC arbiter (and PM8953 behind it).** The
       `0x002244dc` self-loop is SBL1's `boot_error_handler` (`boot_error_handler.c:555`, error
       code 8), reached because `pm_device_init` logs `SPMI Fatal: SPMI bus busy` ×8 then aborts

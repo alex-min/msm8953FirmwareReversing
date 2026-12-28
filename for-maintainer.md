@@ -14,15 +14,20 @@ Context for each ask lives in `docs/FINDINGS.md`; the current SBL1 wall is the s
 
 ---
 
-## 1. Real SBL1 UART boot log  —  risk: NONE (read-only), highest value
+> **Update (2026-12-28):** the SBL1 `pm_device_init` wall is now understood and turns out to be an
+> **off-device harness gap**, so items 1–2 below are no longer blockers for it (they're still a
+> nice cross-check). Root cause: the abort is SBL1's *generic* code 8; the real failure is a
+> device-config property-handle retrieval (`PMIC: Initialization failed hProp_target handle
+> retrieval!`) because the `devcfg` config blob isn't mapped in emulation — and `dumps/devcfg.mbn`
+> is already in the repo. The remaining high-value device-only ask is **item 3 (EDL/Firehose)**.
 
-**Why:** In emulation the boot dies at `pm_device_init` with `Error code 8 at
-boot_error_handler.c Line 555`. I've proven this is a single missing PMIC resource-id
-(`0x0806cf28[0]` stays `0xffffffff` while ids 1–6 are populated), **not** an SPMI bus error.
-The one thing I can't tell off-device: does `pm_device_init` *succeed* on the real phone? If
-the real SBL1 log shows it completing and moving past `pm_device_init`, then resource id 0 **is**
-registered on-device and my harness has a model gap. If the real device also skips id 0, then the
-`0xe` is tolerated on-device and the divergence is elsewhere. Either answer closes the question.
+## 1. Real SBL1 UART boot log  —  risk: NONE (read-only), nice cross-check
+
+**Why:** In emulation the boot aborts in `pm_device_init` (`Error code 8 ...`). I've since traced
+this to a device-config handle retrieval that fails only because the harness doesn't map the config
+blob — not a hardware-specific condition. A real SBL1 UART log would still be a nice confirmation
+that the phone sails past `pm_device_init` (it must, since it boots), but it's no longer needed to
+unblock the analysis.
 
 **How:** sakura's SBL1 console is BLSP1_UART1 (`serial@78af000`). Capture the raw boot log from
 power-on through the kernel handoff:
@@ -37,7 +42,7 @@ If you can only get it one way, this is the ask that matters most.
 
 ---
 
-## 2. Live PMIC / SPMI peripheral map from the booted kernel  —  risk: NONE (read-only)
+## 2. Live PMIC / SPMI peripheral map from the booted kernel  —  risk: NONE, now optional
 
 **Why:** Confirms which PM8953 peripherals actually exist on this unit, their SID / PPID / type,
 and the SPMI PPID→APID enumeration. That directly tells me which resource id 0 maps to and whether
