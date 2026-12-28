@@ -34,3 +34,6 @@ tools/tzprobe/*.mod
 tools/tzprobe/*.mod.c
 tools/tzprobe/.*.cmd
 tools/tzprobe/.tmp_*
+
+# QEMU EL3 trace logs (debug artifacts)
+qemu-*.log

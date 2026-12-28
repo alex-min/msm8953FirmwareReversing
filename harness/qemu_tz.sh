@@ -36,6 +36,7 @@ common=(
   "$QEMU"
   -machine virt,secure=on,virtualization=off,gic-version=2
   -cpu cortex-a53 -m 4G -nographic
+  -net none
   -device loader,file="$IMG",cpu-num=0
   -d int,mmu,unimp,guest_errors -D "$LOG"
 )
