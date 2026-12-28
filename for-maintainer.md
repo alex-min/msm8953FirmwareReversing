@@ -14,20 +14,19 @@ Context for each ask lives in `docs/FINDINGS.md`; the current SBL1 wall is the s
 
 ---
 
-> **Update (2026-12-28):** the SBL1 `pm_device_init` wall is now understood and turns out to be an
-> **off-device harness gap**, so items 1–2 below are no longer blockers for it (they're still a
-> nice cross-check). Root cause: the abort is SBL1's *generic* code 8; the real failure is a
-> device-config property-handle retrieval (`PMIC: Initialization failed hProp_target handle
-> retrieval!`) because the `devcfg` config blob isn't mapped in emulation — and `dumps/devcfg.mbn`
-> is already in the repo. The remaining high-value device-only ask is **item 3 (EDL/Firehose)**.
+> **Update (2026-12-28):** the SBL1 `pm_device_init` wall is now traced to SBL1's *generic* abort
+> code 8 (not a PMIC error enum), fired by a specific, still-unidentified check in SBL1's PMIC-init
+> cluster. The SPMI/PMIC register layer, APID enumeration, resource-id table and device-config
+> (DALConfig) lookups all work in emulation — so this is a harness-side divergence I can keep
+> chasing off-device; it does **not** currently need device data. The remaining high-value
+> device-only ask is **item 3 (EDL/Firehose)**. Items 1–2 are optional cross-checks.
 
-## 1. Real SBL1 UART boot log  —  risk: NONE (read-only), nice cross-check
+## 1. Real SBL1 UART boot log  —  risk: NONE (read-only), optional cross-check
 
-**Why:** In emulation the boot aborts in `pm_device_init` (`Error code 8 ...`). I've since traced
-this to a device-config handle retrieval that fails only because the harness doesn't map the config
-blob — not a hardware-specific condition. A real SBL1 UART log would still be a nice confirmation
-that the phone sails past `pm_device_init` (it must, since it boots), but it's no longer needed to
-unblock the analysis.
+**Why:** In emulation the boot aborts in `pm_device_init` (`Error code 8 ...`), SBL1's generic abort
+code. A real SBL1 UART log would confirm the phone sails past `pm_device_init` (it must, since it
+boots) and might print a more specific message before the abort, which would help me spot which
+check the harness trips. Useful but not required to continue the analysis.
 
 **How:** sakura's SBL1 console is BLSP1_UART1 (`serial@78af000`). Capture the raw boot log from
 power-on through the kernel handoff:
