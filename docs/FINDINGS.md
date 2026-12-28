@@ -2264,27 +2264,35 @@ code 8** ("bus busy"), is reported by the SPMI error reporter `0x08018a40` (adja
 `SPMI Fatal:` strings) via a thunk at `0x0802de00`, retried 8× (each retry captures the diag
 registers via `0x08017db4`), then aborts into `boot_error_handler.c:555`.
 
-**Why the model is not yet buildable (honest blocker):** the decision/transaction code is not
-statically analysable and could not be pinned from the park. Specifics:
-- The SPMI error reporter `0x08018a40` has **no static BL callers** (invoked via function pointer),
-  and `0x0804e55c`'s STATUS read never fired in the captured window — so the busy path in *this*
-  `pm_device_init` run goes through indirect/relocated code, not the statically-named functions.
-- The `0x0806cxxx` addresses seen earlier were **stale stack data, not executed PCs** — hooking
-  first-exec at `0x0806c4a8`/`0x0806ceb8` never fired, and an `0x0806ce90` dump at the park is all
-  `0x0000` (the error path scrubs its working RAM).
-- A range-limited PC-ring trace (hook on `0x08017000..0x0804f000`, dumped at the first
-  `0x08017db4`) showed the busy path runs the **static diagnostics collector `0x0802dd2a`**: it
-  copies SPMI state from an input struct (`[r2+0x30]`/`[r2+0x34]`) into a report struct
-  (`[r1+0x110..0x128]`) and then `bl 0x08017db0` to append the arbiter diag registers. So the
-  collector and the error reporter are static and analysable; the **busy decision is the collector's
-  upstream caller**, which the range-limited ring did not reach (it is reached via the indirect
-  path, and the 70-entry ring filled with collector instructions first).
-- Remaining next step: statically walk `0x0802dd2a`'s entry/callers (it is in the mapped image, so
-  Ghidra/`FWRE.gpr` can take it) to find who sets `[r2+0x30/0x34]` and the status read + branch
-  that assigns code 8 — or widen the ring and gate it on the collector entry. Then model the
-  arbiter STATUS to report DONE, and face the **PM8953 PMIC** register responses behind it (chip
-  id/revision/straps) — a further device-specific surface. No STATUS/response value is guessed here
-  (no-ducktaping); the model waits on that walk.
+**Model built (`harness/pbl/spmi.py`) — the bus-busy wall is cleared.** The transaction chain
+is fully static after all: transaction wrapper → `0x08017bd8` → the wait `0x0804e55c`, which reads
+STATUS at `base + ch*0x1000 + {obsrvr 0xc00008 | chnls 0x400008} + ee*0x8000` (i.e. channel block
+`+0x8`; offsets are the literals at `0x0804e5f8`/`0x0804e5fc`, base pointer `*(0x0805f2dc)` =
+`0x02000000` at runtime). Both readers require bit0 **set**: the pre-issue check `0x08017c6c`
+(`and r0,#1; cbz r0, <return error 1>`) and the completion poll `0x0804e55c` (bit0 DONE). Zero-backed
+memory gives bit0 = 0, so every transaction reports "bus busy". `spmi.py` pre-maps the chnls
+(`0x02400000`) and obsrvr (`0x02c00000`) regions and seeds every block's STATUS (`+0x8`) to `0x1`
+(DONE, no error) — a faithful instant-completion arbiter. Result (16 STATUS reads → DONE): the 8×
+`SPMI bus busy` retries are **gone**, and `pbl_smoke.py` still reaches the SBL1 entry on both boot
+paths (no regression). Inference marked in the file: transactions never FAILURE/DENIED/DROPPED
+(bits 1..3 clear); overridable via `PBL_SPMI_STATUS`.
+
+**Next wall — the PM8953 PMIC read data.** With the arbiter satisfied, `pm_device_init` still
+aborts into `boot_error_handler.c:555` with a bare `Error code 8` (no `SPMI bus busy` prefix now) —
+the model returns `0` for PMIC *read-data* registers, so a downstream PMIC check (chip id /
+revision / strap) most likely fails. Pinning that exact check and modelling PM8953 register
+responses is the next step; it is a device-specific surface. No PMIC value is guessed
+(no-ducktaping); the PM8953 model waits on pinning that check.
+
+How the status register was found (the trail that resolved it): a range-limited PC-ring trace
+(hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the
+**static diagnostics collector `0x0802dd2a`** (copies SPMI state into a report struct, then
+`bl 0x08017db0` to append the arbiter diag registers), reached from the transaction wrapper
+`0x0802dc??` whose `bl 0x08017bd8` is the SPMI command primitive; `0x08017bd8` flows into the
+command-issue path and `bl 0x0804e55c`, the STATUS poll. (Two earlier dead-ends: the `0x0806cxxx`
+addresses were **stale stack data**, not executed code — hooks there never fired and the region is
+scrubbed to `0x0000` by the park; and an initial pin-probe used slightly-off PCs, so `0x0804e55c`'s
+read looked absent when it is in fact the poll.)
 
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
@@ -2714,7 +2722,17 @@ returning misleading success.
       path; SBL1 now runs ~530k instructions past the wall, drains 1110 console bytes, and parks
       at `0x002244dc` (next frontier below). SBL1 runs need `--max-map 0` (its memory init touches
       >256 pages).
-- [~] **SBL1 next frontier — the SPMI PMIC arbiter (investigated; model not yet buildable).** The
+- [x] **SBL1 — SPMI PMIC-arbiter model built (`harness/pbl/spmi.py`); bus-busy wall cleared.** The
+      arbiter STATUS registers (channel block `+0x8` in the chnls/obsrvr regions, bit0 = DONE) are
+      seeded to DONE, so SBL1's pre-issue check and completion poll both pass; the 8× `SPMI bus
+      busy` retries are gone and `pbl_smoke.py` still reaches the SBL1 entry on both paths. Full
+      trace and register map in [[SPMI PMIC-arbiter investigation]].
+- [ ] **SBL1 next frontier — the PM8953 PMIC read data.** With the arbiter satisfied,
+      `pm_device_init` still aborts at `boot_error_handler.c:555` (`Error code 8`, no `SPMI bus
+      busy` now) because the model returns `0` for PMIC read-data registers. Pin the failing PMIC
+      check (chip id / revision / strap) and model PM8953 register responses — a device-specific
+      surface. Old framing kept for context:
+- [~] **(superseded) model the SPMI PMIC arbiter (and PM8953 behind it).** The
       `0x002244dc` self-loop is SBL1's `boot_error_handler` (`boot_error_handler.c:555`, error
       code 8), reached because `pm_device_init` logs `SPMI Fatal: SPMI bus busy` ×8 then aborts
       (see the UART boot-log success block). See [[SPMI PMIC-arbiter investigation]] for the full

@@ -156,6 +156,16 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   bytes, and parks at a RAM wait loop `0x002244dc`. **SBL1 runs need `--max-map 0`** — its memory
   init legitimately touches >256 pages, past the default "wild access" cap. See FINDINGS
   "UART model: SBL1's console write no longer hangs".
+- The SPMI PMIC arbiter is modelled (`pbl/spmi.py`): SBL1's `pm_device_init` talks to the PMIC
+  over the arbiter (`spmi@200f000`) at a unified base `0x02000000`, reaching channel blocks at
+  `+0x400000` (chnls) / `+0xc00000` (obsrvr); the transaction STATUS is at block `+0x8`, bit0 DONE
+  (decode in `0x0804e55c`). Both the pre-issue check `0x08017c6c` and the completion poll require
+  bit0 **set**, so zero-backed MMIO reported `SPMI bus busy` (error code 8, `boot_error_handler.c
+  :555`). The model pre-maps the chnls/obsrvr regions and seeds every block's STATUS to DONE
+  (instant-completion arbiter; `PBL_SPMI_STATUS`/`PBL_SPMI_TRACE`). That clears the bus-busy wall
+  (16 transactions complete; no `pbl_smoke` regression). The next wall is the **PM8953 PMIC read
+  data** (the model returns 0; `pm_device_init` then fails a PMIC check, still `Error code 8`). See
+  FINDINGS "SPMI PMIC-arbiter investigation".
 - `ctx+0x38` is the PBL's **MMU-active guard**, not a fatal flag: set by `0x1107c0`
   after MMU enable, cleared by `0x110840` after disable, read at `0x1105b0` to skip
   re-enabling. It does not trigger hangs — in the `0x103e8c` crash arm it only adds a
