@@ -2566,11 +2566,18 @@ So `0x080071e4(struct)` returns **0 when `[struct+0xc] & 3 == 0`** (low 2 bits o
 clear), and that 0 is what reaches the abort. The field is almost certainly a "present/valid" flag
 on a PMIC/boot object that the harness leaves zero.
 
+**The object and flag are pinned (trace at the failing call).** The `struct` is the runtime global
+**`0x08070b70`** (BSS — not in a loaded segment, so built at runtime; literal refs at `0x08006a30`,
+`0x080071e0`), and at the abort `[0x08070b70 + 0xc] = 0x00400080`. `0x00400080 & 3 == 0`, so the
+check fails. The same object is tested from three call sites (`lr = 0x08005811`, `0x08005817`,
+`0x08005843`); only the third (`0x08005842`) treats the `0` as fatal, so bits 0/1 read like an
+access-permission pair (e.g. read/write) that the fatal site requires and the harness leaves clear.
+
 > [!note]
 > **Still a harness-side question, off-device.** Reads/writes/polls/APID/resource-id/config all
-> work; the abort is `0x080071e4` seeing `[struct+0xc] & 3 == 0`. Next step: identify the `struct`
-> (trace `r0` into `0x080071e4`, and what populates `[struct+0xc]`) and why its low 2 bits are
-> clear in the harness. No device data needed.
+> work; the abort is `0x080071e4` seeing `[0x08070b70 + 0xc] = 0x00400080` (low 2 bits clear). Next
+> step: `--watch 0x08070b7c` to find what sets that flag and why bits 0/1 stay clear in the harness
+> (and what the three call sites `0x08005811/17/43` each do with the result). No device data needed.
 
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
