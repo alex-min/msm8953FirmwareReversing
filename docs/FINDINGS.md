@@ -2336,18 +2336,29 @@ indirectly (function pointer).
 > TYPE/SUBTYPE map is necessary but **not sufficient**, and was not the trigger. Device is not
 > attached (`lsusb`: no `05c6:9008`), so the on-device cross-check is unavailable.
 >
-> The translate helper is `0x0803c774(r0=id, r1=base, r2=out)`: it first reads a **gate flag
-> byte** and, if zero, returns error `0x16` (which `0x0803e46c` converts to `0xe`, cascading to
-> `Error code 8`); for `id<7` it indexes an 8-entry table, for `id==7` returns `base+0xe`. The
-> literal pool gives the two addresses, and both are **outside the file image** (SBL1 RW
-> data / BSS, so zero in the harness):
-> - gate flag byte: **`0x0805f1f8`** (same data region as the SPMI unified-base word
->   `0x0805f2dc` the arbiter trace found)
-> - translate table base: **`0x0806cf28`**
+> The translate helper is `0x0803c774(r0=id, r1=base, r2=out)`: it reads a gate flag byte at
+> **`0x0805f1f8`** (ok if nonzero), rejects `r1>1` or `id>7`, returns `base+0xe` for `id==7`,
+> else `out = table[id] + base` and errors `0x16` if that is `>= 0xe`. `0x0803e46c` turns `0x16`
+> into `0xe`, cascading to `Error code 8`.
 >
-> So the precise next-session target is: **find what sets `0x0805f1f8` and fills `0x0806cf28`**
-> during PMIC init — an earlier init step isn't completing in the harness, leaving both zero.
-> This is a localized reversing task, not a guess.
+> Instrumenting the actual values at `0x0803c774` (`scratchpad/translate_why.py`,
+> `scratchpad/flag_trace.py`) corrects two guesses:
+> - the gate flag `0x0805f1f8` **is set to 1** at `0x08041aaa` (not zero); it is fine.
+> - the translate table at **`0x0806cf28`** (8 entries) is initialised to **all `0xffffffff`**
+>   at `0x08005c8c` (empty sentinels) and never populated. The helper is called for `id=0` and
+>   `id=1` with `base=0`, so `table[id] = 0xffffffff`, `0xffffffff >= 0xe` → error `0x16`.
+>
+> (An earlier draft said "both zero"; the flag read-back of 0 came from misreading Unicorn's
+> `MEM_READ` hook `value` arg, which is not the data read. Corrected here.)
+>
+> So the wall is an **unpopulated resource-ID translation table**: nothing registers resources
+> (ids 0/1) into `0x0806cf28`, which is the job of the **PMIC peripheral driver probe** — and
+> that probe only runs for peripherals the SPMI enumeration finds present. This reconnects to the
+> PM8953 type/subtype map: it **is** needed, but *indirectly* (a valid descriptor makes a driver
+> probe and register its resource id), which is why the crude single-constant A/B above did not
+> move the needle. Next-session target: trace what writes real small values (`< 0xe`) into
+> `0x0806cf28[0..1]` on a device that enumerates, i.e. model the PM8953 peripheral(s) whose probe
+> registers those resources. A localized reversing task, not a guess.
 
 How the status register was found (the trail that resolved it): a range-limited PC-ring trace
 (hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the
@@ -2806,10 +2817,13 @@ returning misleading success.
       lookup `0x0803c760` (`table[r1+r0*12]`) that returns `0xffffffff` (not-found) and aborts at
       `boot_error_handler.c:555` (`Error code 8`). An A/B test proved the error is **not** gated on
       the peripheral ID block (nonzero RDATA0 changes nothing), so the earlier "peripheral-type map"
-      framing was wrong — a PM8953 type/subtype map is necessary but not sufficient. The real next
-      step is to pin what populates the empty resource table (static config vs a model-zeroed read
-      path). Device-specific and non-trivial; see [[SPMI PMIC-arbiter investigation]]. Old framing
-      kept for context:
+      framing was wrong — the trigger is an unpopulated resource-ID table `0x0806cf28` (all
+      `0xffffffff`). That table is filled by the PMIC peripheral driver *probe*, which runs only
+      for peripherals the SPMI enumeration finds present — so a PM8953 type/subtype map is needed
+      after all, but *indirectly* (valid descriptor → driver probes → registers resource id). Next
+      step: model the PM8953 peripheral(s) whose probe writes `< 0xe` into `0x0806cf28[0..1]`.
+      Device-specific and non-trivial; see [[SPMI PMIC-arbiter investigation]]. Old framing kept
+      for context:
 - [~] **(superseded) model the SPMI PMIC arbiter (and PM8953 behind it).** The
       `0x002244dc` self-loop is SBL1's `boot_error_handler` (`boot_error_handler.c:555`, error
       code 8), reached because `pm_device_init` logs `SPMI Fatal: SPMI bus busy` ×8 then aborts
