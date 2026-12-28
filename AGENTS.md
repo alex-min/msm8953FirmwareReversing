@@ -11,6 +11,7 @@ All research notes live in `docs/`.
 - `docs/FINDINGS.md` — master note: current status, live leads, next steps, device-test checklist.
 - `docs/attack_surface_map.md` — static analysis of `tz.mbn` (dispatch tables, string inventory).
 - `docs/flash_delivery_paths.md` — delivery side (EDL/Firehose): can a modified image be written/booted.
+- `docs/aboot_fastboot_surface.md` — aboot/appsboot fastboot command→handler map (unauthenticated USB-input surface).
 - `docs/trustzone_vulnerability_inventory.md` — public CVE/QPSA triage.
 - `docs/pbl_emulation_plan.md` — BootROM harness spec: memory map, reset register contract,
   Sahara module map.

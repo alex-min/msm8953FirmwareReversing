@@ -52,6 +52,9 @@ Referenced artifacts, with the binary each address belongs to:
   — public CVE/QPSA triage for this chip family.
 - **[[Flash and delivery paths for MSM8953]]** — `flash_delivery_paths.md` — EDL / Firehose /
   unlock research. Answers whether a modified image can be written at all.
+- **[[aboot/appsboot fastboot attack surface]]** — `aboot_fastboot_surface.md` — the fastboot
+  command→handler table in `emmc_appsboot.mbn` (unauthenticated USB input): 23 handlers mapped,
+  high-value targets (`flash:` sparse parse, `boot` header parse, `oem unlock`, `oem edl`) flagged.
 - **[[PBL emulation plan for MSM8953]]** — `pbl_emulation_plan.md` — running the BootROM
   off-device. Memory map, reset register contract, Sahara module map. Harness built;
   first runs diverge at `0x117388` — see [[PBL emulation harness: first runs]].
