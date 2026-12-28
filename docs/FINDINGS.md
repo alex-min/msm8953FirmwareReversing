@@ -2264,15 +2264,27 @@ code 8** ("bus busy"), is reported by the SPMI error reporter `0x08018a40` (adja
 `SPMI Fatal:` strings) via a thunk at `0x0802de00`, retried 8× (each retry captures the diag
 registers via `0x08017db4`), then aborts into `boot_error_handler.c:555`.
 
-**Why the model is not yet buildable (honest blocker):** the transaction/decision code runs from
-**runtime-relocated RAM at `0x0806cxxx`** which the error path **scrubs to zero** before the park
-(an `0x0806ce90..` dump at the park is all `0x0000`), and the static image has nothing at that VA
-(`unmapped`). `0x0804e55c`'s STATUS read did not fire in the captured window, so the exact
-status register + required bit for *this* `pm_device_init` path is not pinned. Capture it live —
-hook first-exec in `0x0806c000..0x0806d000` and dump the RAM code at that moment — before writing
-`harness/pbl/spmi.py`. Then the PM8953 PMIC register responses behind the arbiter are a further,
-device-specific surface. No STATUS/response value is guessed here (no-ducktaping): the model waits
-on the live RAM trace.
+**Why the model is not yet buildable (honest blocker):** the decision/transaction code is not
+statically analysable and could not be pinned from the park. Specifics:
+- The SPMI error reporter `0x08018a40` has **no static BL callers** (invoked via function pointer),
+  and `0x0804e55c`'s STATUS read never fired in the captured window — so the busy path in *this*
+  `pm_device_init` run goes through indirect/relocated code, not the statically-named functions.
+- The `0x0806cxxx` addresses seen earlier were **stale stack data, not executed PCs** — hooking
+  first-exec at `0x0806c4a8`/`0x0806ceb8` never fired, and an `0x0806ce90` dump at the park is all
+  `0x0000` (the error path scrubs its working RAM).
+- A range-limited PC-ring trace (hook on `0x08017000..0x0804f000`, dumped at the first
+  `0x08017db4`) showed the busy path runs the **static diagnostics collector `0x0802dd2a`**: it
+  copies SPMI state from an input struct (`[r2+0x30]`/`[r2+0x34]`) into a report struct
+  (`[r1+0x110..0x128]`) and then `bl 0x08017db0` to append the arbiter diag registers. So the
+  collector and the error reporter are static and analysable; the **busy decision is the collector's
+  upstream caller**, which the range-limited ring did not reach (it is reached via the indirect
+  path, and the 70-entry ring filled with collector instructions first).
+- Remaining next step: statically walk `0x0802dd2a`'s entry/callers (it is in the mapped image, so
+  Ghidra/`FWRE.gpr` can take it) to find who sets `[r2+0x30/0x34]` and the status read + branch
+  that assigns code 8 — or widen the ring and gate it on the collector entry. Then model the
+  arbiter STATUS to report DONE, and face the **PM8953 PMIC** register responses behind it (chip
+  id/revision/straps) — a further device-specific surface. No STATUS/response value is guessed here
+  (no-ducktaping); the model waits on that walk.
 
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
