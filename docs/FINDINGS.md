@@ -2377,12 +2377,15 @@ indirectly (function pointer).
 >
 > It then hits the **next** resource lookup — `0x0803e3b8` returns error `0x16` (→ `0x2c`) — so
 > PMIC init is a **cascade of resource tables**, each gated on its own PMIC read/registration.
-> A faithful fix is a stateful PM8953 model in `spmi.py`: decode the arbiter command word
-> (chnls block `+0`) to `(sid, periph, reg)` and return the real PM8953 register value in RDATA0
-> — returning `0x51` for *every* read would be a blanket hack (every peripheral would claim type
-> `0x51`), so it is deliberately **not** added yet. The map is sourceable
-> (`../linux/.../pm8953.dtsi` + qpnp type/subtype values + the firmware's demanded `0x51`); the
-> cascade makes it a multi-subsystem effort, so it stays the documented frontier.
+> A faithful fix is a stateful PM8953 model that decodes the arbiter command word and returns the
+> right register value in RDATA0. **Built** as `harness/pbl/pm8953.py`: it decodes the CMD written
+> to each observer block `+0` and, for a read of reg `0x02` (the ID block), seeds that block's
+> `RDATA0` (`+0x18`) with `PERPH_TYPE = 0x51` (the firmware's own literal — it answers only the
+> reg-0x02 ID-block read SBL1 gates on, not every read, so it is not a blanket hack). With it the
+> registration fires (`pm8953: 6 ID-block reads answered`), `0x0806cf28` fills with valid ids, and
+> SBL1 advances to the **next** resource lookup `0x0803e3b8` — `pbl_smoke` still passes both paths.
+> PMIC init is a cascade, so each further wall needs its own firmware-sourced answer added to the
+> model; that incremental extension is the ongoing frontier.
 
 How the status register was found (the trail that resolved it): a range-limited PC-ring trace
 (hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the

@@ -18,6 +18,7 @@ from .crypto import CryptoEngine
 from .timer import FreeRunningTimer
 from .uart import Uart
 from .spmi import Spmi
+from .pm8953 import Pm8953
 from .dwc3 import Dwc3
 from .rom import RomGuard
 from .usbip import HostBridge, UsbipServer
@@ -94,7 +95,7 @@ def parse_args(argv=None, description=""):
 
 
 def build_models(args):
-    models = [DeviceModel(), RomGuard(), Dwc3(), CryptoEngine(), FreeRunningTimer(), Uart(), Spmi()]
+    models = [DeviceModel(), RomGuard(), Dwc3(), CryptoEngine(), FreeRunningTimer(), Uart(), Spmi(), Pm8953()]
     gcc = ClockController(GCC_BASE, "gcc")
     # Branches the kernel driver does not list; evidence is the PBL's own
     # enable-and-wait-for-CLK_OFF-clear at 0x116ef4 / 0x116f1c.

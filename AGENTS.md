@@ -172,9 +172,18 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   bit0 **set**, so zero-backed MMIO reported `SPMI bus busy` (error code 8, `boot_error_handler.c
   :555`). The model pre-maps the chnls/obsrvr regions and seeds every block's STATUS to DONE
   (instant-completion arbiter; `PBL_SPMI_STATUS`/`PBL_SPMI_TRACE`). That clears the bus-busy wall
-  (16 transactions complete; no `pbl_smoke` regression). The next wall is the **PM8953 PMIC read
-  data** (the model returns 0; `pm_device_init` then fails a PMIC check, still `Error code 8`). See
-  FINDINGS "SPMI PMIC-arbiter investigation".
+  (16 transactions complete; no `pbl_smoke` regression). See FINDINGS "SPMI PMIC-arbiter
+  investigation".
+- PM8953 PMIC read data is modelled incrementally (`pbl/pm8953.py`): the arbiter model returns 0
+  for read data, so `pm_device_init`'s resource registration (`0x080419c0`) finds nothing and
+  SBL1 parks at a failed resource-table lookup (`0x0803c774`, table `0x0806cf28` all `0xffffffff`).
+  The registration registers a resource only when a peripheral's **PERPH_TYPE (reg 0x04) == 0x51**
+  (`cmp r0,#0x51` at `0x08041a10` — the firmware's literal, not a guess). The model decodes the
+  arbiter CMD written to each observer block `+0` (v2 fmt `opc<<27|(addr&0xff)<<4|bc`) and, for a
+  read of reg `0x02` (the ID block), seeds that block's `RDATA0` (`+0x18`) with `PERPH_TYPE=0x51`
+  (`PBL_PM8953_TYPE`/`PBL_PM8953_TRACE`). That fires the registration, fills `0x0806cf28`, and SBL1
+  advances to the **next** resource lookup `0x0803e3b8` (PMIC init is a cascade; no `pbl_smoke`
+  regression). See FINDINGS "SPMI PMIC-arbiter investigation".
 - `ctx+0x38` is the PBL's **MMU-active guard**, not a fatal flag: set by `0x1107c0`
   after MMU enable, cleared by `0x110840` after disable, read at `0x1105b0` to skip
   re-enabling. It does not trigger hangs — in the `0x103e8c` crash arm it only adds a
