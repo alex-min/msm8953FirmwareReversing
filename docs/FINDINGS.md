@@ -2549,11 +2549,28 @@ reliable trace.
 > Lesson: the per-frame stack backtrace was unreliable here (stack held stale words); the harness's
 > own last-40-PCs at a capped run is the trustworthy instrument for the abort path.
 
+**The failing check is pinned: `0x080071e4`.** From confirmed-PC disassembly, `0x08005842` is an
+unconditional abort trampoline (`bl 0x08006364`, followed by data), and the check that drives it is:
+
+```
+0x080071e4  push {r4,r5,r6,lr}
+0x080071e6  mov  r4, r0            ; r4 = arg struct
+0x080071e8  ldr  r0, [r4, #0xc]    ; flag word at struct+0xc
+0x080071ea  lsls r1, r0, #0x1e     ; keep low 2 bits
+0x080071ec  beq  0x08007216        ; if (flag & 3)==0 -> return 0 (FAILURE)
+...
+0x08007216  movs r0, #0 ; pop      ; the failure return
+```
+
+So `0x080071e4(struct)` returns **0 when `[struct+0xc] & 3 == 0`** (low 2 bits of a flag field
+clear), and that 0 is what reaches the abort. The field is almost certainly a "present/valid" flag
+on a PMIC/boot object that the harness leaves zero.
+
 > [!note]
 > **Still a harness-side question, off-device.** Reads/writes/polls/APID/resource-id/config all
-> work; the abort is a specific check in the `0x08007xxx` PMIC-init cluster returning failure.
-> Next step: identify that check (disassemble the `0x08007xxx` function whose tail is
-> `0x08007216`, and its caller at `0x08005842`) and what state it tests. No device data needed.
+> work; the abort is `0x080071e4` seeing `[struct+0xc] & 3 == 0`. Next step: identify the `struct`
+> (trace `r0` into `0x080071e4`, and what populates `[struct+0xc]`) and why its low 2 bits are
+> clear in the harness. No device data needed.
 
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
@@ -3067,8 +3084,9 @@ returning misleading success.
         check in the `0x08007xxx` PMIC-init cluster returning `0` → abort thunk `0x08006364` →
         `0x08006a94` → stub `0x0801b3f0` → `boot_error_handler.c:555`. SPMI/PMIC register layer,
         APID enum, resource-id and config all work; the boot dies on a specific, not-yet-identified
-        check in `pm_device_init`. **Next step (off-device): disassemble the `0x08007xxx` function
-        whose tail is `0x08007216` and its caller at `0x08005842`, and find what state it tests.**
+        check in `pm_device_init`. The check is now pinned: `0x080071e4` returns 0 (→abort) when
+        `[struct+0xc] & 3 == 0` — a flag field's low 2 bits clear. **Next step (off-device): trace
+        the `struct` arg into `0x080071e4` and find what should set `[struct+0xc]` low bits.**
         See [[code 8 is SBL1's generic abort code; the failing check is still in the PMIC-init cluster (`2026-12-28`)]].
 - [~] **(superseded) model the SPMI PMIC arbiter (and PM8953 behind it).** The
       `0x002244dc` self-loop is SBL1's `boot_error_handler` (`boot_error_handler.c:555`, error
