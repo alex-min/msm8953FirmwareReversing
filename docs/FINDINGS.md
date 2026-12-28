@@ -2573,11 +2573,27 @@ check fails. The same object is tested from three call sites (`lr = 0x08005811`,
 `0x08005843`); only the third (`0x08005842`) treats the `0` as fatal, so bits 0/1 read like an
 access-permission pair (e.g. read/write) that the fatal site requires and the harness leaves clear.
 
-> [!note]
-> **Still a harness-side question, off-device.** Reads/writes/polls/APID/resource-id/config all
-> work; the abort is `0x080071e4` seeing `[0x08070b70 + 0xc] = 0x00400080` (low 2 bits clear). Next
-> step: `--watch 0x08070b7c` to find what sets that flag and why bits 0/1 stay clear in the harness
-> (and what the three call sites `0x08005811/17/43` each do with the result). No device data needed.
+**Who writes the flag (`--watch 0x08070b7c`, write-watch not a per-insn trace).** Exactly three
+writers touch `[0x08070b70 + 0xc]` before the abort:
+
+| PC | writes | what it manages |
+|----|--------|-----------------|
+| `0x0010f6f8` | `0x00000000` | PBL zeroing BSS (initial) |
+| `0x08006c86` | `…0x00400000` | writer A: `ldr; bic #0x280000; orr #0x400000; str` — state bits 19/21/22 |
+| `0x080070e6` | `…0x00400080` | writer B: sets bit 7 (`0x80`) |
+
+The field settles at `0x00400080` (bits 7 and 22) and toggles between `0x00400000`/`0x00400080`.
+**No writer ever sets bits 0/1** — the exact bits `0x080071e4` requires (`(flag & 3) != 0`). So the
+flag is a runtime **state word** whose low 2 bits a normal init path would set, and that path never
+runs in emulation.
+
+> [!caution]
+> **Inference (not yet proven):** the low 2 bits are most likely gated on a PMIC register read the
+> harness does not yet map (`pbl/pm8953.py` returns `0` for unmapped reads — the same pattern that
+> surfaced every earlier PMIC wall), so the branch that would set them is skipped. Next step to
+> confirm: break where bits 0/1 *would* be set (find the `orr …,#3`/`orr …,#1`/`orr …,#2` on a
+> value later stored to `+0xc`, or trace back from writer A/B's callers) and see which register
+> read it depends on. No device data needed.
 
 ### Real QFPROM fuses boot the PBL to SBL1 (`--qfprom`, 2026-12-27)
 
