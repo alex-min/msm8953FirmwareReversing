@@ -2304,6 +2304,21 @@ the next frontier; `spmi.py` deliberately stops at the arbiter. The read primiti
 `0x08046044` (RDATA at obsrvr block `+0x18`); the caller that dispatches on the type is reached
 indirectly (function pointer).
 
+> [!warning]
+> The command decode above is wrong (the register nibble was conflated with the byte-count
+> field). The MSM8953 arbiter uses the kernel's **v2** format
+> (`../linux/drivers/spmi/spmi-pmic-arb.c:1632`): `cmd = (opc<<27) | ((addr&0xff)<<4) | (bc&7)`.
+> Re-decoding:
+> - `0x08000003` → opc 1, **addr 0x00**, bc 3 → **read 4 bytes** at peripheral reg 0x00
+> - `0x08000023` → opc 1, **addr 0x02**, bc 3 → **read 4 bytes** at peripheral reg 0x02
+>
+> So SBL1 does not read "reg 0x03 / 0x23"; it does two 4-byte reads of each peripheral's **ID
+> block** — reg 0x02 returns bytes `[0x02, 0x03, PERPH_TYPE 0x04, PERPH_SUBTYPE 0x05]` as a LE
+> word, via `RDATA0` at obsrvr block `+0x18` (= the kernel's `PMIC_ARB_RDATA0`). With the model
+> returning 0 the TYPE/SUBTYPE read 0, so every peripheral looks absent. The PM8953 model must
+> return each peripheral's real TYPE/SUBTYPE at reg 0x04/0x05; the conclusion (device-specific
+> peripheral map needed) is unchanged.
+
 How the status register was found (the trail that resolved it): a range-limited PC-ring trace
 (hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the
 **static diagnostics collector `0x0802dd2a`** (copies SPMI state into a report struct, then
