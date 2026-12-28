@@ -2281,12 +2281,28 @@ paths (no regression). Inference marked in the file: transactions never FAILURE/
 aborts into `boot_error_handler.c:555` with a bare `Error code 8` (no `SPMI bus busy` prefix now).
 SBL1's read transactions fetch the PMIC register value from the **obsrvr channel block `+0x18`
 (RDATA)** via the copy primitive `0x08046044` (`ldr r0,[block+0x18]` at `0x0804605c`, then copies
-up to 4 bytes to the caller) — only 7 such reads happen, one per enumerated channel, all returning
-`0` because the model zero-backs RDATA. A downstream PMIC check (chip id / revision / strap = 0 →
-invalid) then fails. Next step: decode the PPID each read command carries (the command word SBL1
-writes to the chnls block `+0`), find which PM8953 register and expected value `pm_device_init`
-requires, and return it from RDATA. That is the device-specific PM8953 surface. No PMIC value is
-guessed (no-ducktaping); the PM8953 model waits on pinning the required register/value.
+up to 4 bytes to the caller), all returning `0` because the model zero-backs RDATA.
+
+Decoding the command words SBL1 writes to the chnls block `+0` (`scratchpad/ppid.py`) shows this is
+**PMIC peripheral enumeration**, not a single chip-id check:
+
+```
+W +0x10 = 0x51                         (config)
+W +0    = 0x00000040  opcode 0 WRITE  reg 0x40
+W +0    = 0x08000003  opcode 1 READ   reg 0x03   (PERPH_TYPE) ch 0x2c08 -> 0
+W +0    = 0x08000023  opcode 1 READ   reg 0x23                ch 0x2c08 -> 0
+  ... reg 0x23 READ repeated across channels 0x2c10/18/20/28/30 -> all 0
+```
+
+So SBL1 reads each SPMI peripheral's **PERPH_TYPE (reg 0x03)** / revision (reg 0x23); with the
+model returning 0 every peripheral looks absent, enumeration finds no PMIC, and `pm_device_init`
+aborts with `Error code 8`. Progressing requires returning the **PM8953 peripheral-type/subtype
+map** — real hardware descriptors SBL1 reads *from* the chip (they are not embedded in the image,
+so they cannot be derived from the firmware and must come from the PM8953 register map /
+downstream sources, not a guess). That is a large device-specific model (many peripherals), and is
+the next frontier; `spmi.py` deliberately stops at the arbiter. The read primitive is
+`0x08046044` (RDATA at obsrvr block `+0x18`); the caller that dispatches on the type is reached
+indirectly (function pointer).
 
 How the status register was found (the trail that resolved it): a range-limited PC-ring trace
 (hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the
@@ -2698,10 +2714,15 @@ returning misleading success.
         `0x86602c9c`). So the arg block handlers read is an immutable S-EL1 snapshot: S-EL0 cannot
         swap a validated pointer before use, and a continuation re-reading `[x19+N]` re-reads the
         same word. See [[The arg block is an S-EL1 snapshot: TOCTOU and continuation-reread closed]].
-      - [ ] **Still open (narrowed):** a double-fetch of *validated-buffer contents* (not the arg
-        block) — a handler reading a length/type from a validated S-EL0 buffer twice while another
-        core mutates it; small surface given the fixed-size-copy result. Plus a live current-task
-        object so `--audit-syscalls` exercises the post-gate copy paths.
+      - [x] **Buffer-contents double-fetch — examined, clean.** Classified all 84 gate sites by
+        their post-success path (`scratchpad/postgate.py`): the surface is overwhelmingly
+        *validate-then-`return-error` stubs* (load an arg for the log, set a negative error code
+        `-0x5f..-0x73`, branch to a shared log tail), and the handful of real handlers pass the
+        **gate-validated pointer** to a sub-function rather than re-reading a length/type from the
+        buffer. No handler was found that reads a size/count from a validated S-EL0 buffer twice
+        and copies on the second read. (This QSEE build stubs most syscalls.)
+      - [ ] **Still open:** a live current-task object so `--audit-syscalls` exercises the
+        post-gate copy paths (lifts the "floor" caveat); see the `[!caution]` in the attack map.
 - [~] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. **Dynamic whole-table pass done** (`tz_lift.py
       --audit-dispatch`, see
@@ -2731,11 +2752,14 @@ returning misleading success.
       seeded to DONE, so SBL1's pre-issue check and completion poll both pass; the 8× `SPMI bus
       busy` retries are gone and `pbl_smoke.py` still reaches the SBL1 entry on both paths. Full
       trace and register map in [[SPMI PMIC-arbiter investigation]].
-- [ ] **SBL1 next frontier — the PM8953 PMIC read data.** With the arbiter satisfied,
-      `pm_device_init` still aborts at `boot_error_handler.c:555` (`Error code 8`, no `SPMI bus
-      busy` now) because the model returns `0` for PMIC read-data registers. Pin the failing PMIC
-      check (chip id / revision / strap) and model PM8953 register responses — a device-specific
-      surface. Old framing kept for context:
+- [ ] **SBL1 next frontier — the PM8953 peripheral-type map.** With the arbiter satisfied,
+      `pm_device_init` does PMIC *peripheral enumeration* (opcode-1 READs of reg `0x03` PERPH_TYPE
+      and `0x23` across channels, RDATA at obsrvr block `+0x18`); the model returns `0`, every
+      peripheral looks absent, enumeration finds no PMIC, and it aborts at `boot_error_handler.c
+      :555` (`Error code 8`). To progress, a `PM8953` model behind `spmi.py` must return each
+      peripheral's real type/subtype (hardware descriptors from the PM8953 register map /
+      downstream sources — not guessable from the image). Large, device-specific; see
+      [[SPMI PMIC-arbiter investigation]]. Old framing kept for context:
 - [~] **(superseded) model the SPMI PMIC arbiter (and PM8953 behind it).** The
       `0x002244dc` self-loop is SBL1's `boot_error_handler` (`boot_error_handler.c:555`, error
       code 8), reached because `pm_device_init` logs `SPMI Fatal: SPMI bus busy` ×8 then aborts
