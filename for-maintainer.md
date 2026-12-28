@@ -1,0 +1,110 @@
+# For the maintainer — device-side data requests
+
+You have the physical sakura (Redmi 6 Pro, MSM8953). I'm working off-device from the
+firmware images and the Unicorn harness, and I've hit a few questions that only the real
+phone can settle. This file lists what would help, most useful first, with the exact capture
+steps and a clear risk label on each. Nothing here is required all at once — even item 1
+alone unblocks the current wall.
+
+Context for each ask lives in `docs/FINDINGS.md`; the current SBL1 wall is the subsection
+**"Corrected: `Error code 8` is not an SPMI bus timeout — it is a missing resource-id"**.
+
+> All images are OEM-copyrighted and gitignored (`*.mbn`, `*.bin`). Keep every dump **local** —
+> drop them in `dumps/`, don't commit them. A plain text/log paste is fine to share directly.
+
+---
+
+## 1. Real SBL1 UART boot log  —  risk: NONE (read-only), highest value
+
+**Why:** In emulation the boot dies at `pm_device_init` with `Error code 8 at
+boot_error_handler.c Line 555`. I've proven this is a single missing PMIC resource-id
+(`0x0806cf28[0]` stays `0xffffffff` while ids 1–6 are populated), **not** an SPMI bus error.
+The one thing I can't tell off-device: does `pm_device_init` *succeed* on the real phone? If
+the real SBL1 log shows it completing and moving past `pm_device_init`, then resource id 0 **is**
+registered on-device and my harness has a model gap. If the real device also skips id 0, then the
+`0xe` is tolerated on-device and the divergence is elsewhere. Either answer closes the question.
+
+**How:** sakura's SBL1 console is BLSP1_UART1 (`serial@78af000`). Capture the raw boot log from
+power-on through the kernel handoff:
+
+- Easiest if you have a UART break-out (the 3-pin / headphone-jack UART on these Xiaomi units,
+  typically **115200 8N1**): `cat /dev/ttyUSB0` (or `screen /dev/ttyUSB0 115200`) while booting.
+- Paste the full text, from `Format: Log Type ...` onward. The lines I care about are everything
+  after `SBL1, Start` — especially whether `pm_device_init, Start` is followed by more progress
+  lines or by an error.
+
+If you can only get it one way, this is the ask that matters most.
+
+---
+
+## 2. Live PMIC / SPMI peripheral map from the booted kernel  —  risk: NONE (read-only)
+
+**Why:** Confirms which PM8953 peripherals actually exist on this unit, their SID / PPID / type,
+and the SPMI PPID→APID enumeration. That directly tells me which resource id 0 maps to and whether
+it's present — i.e. whether I should model its ID-block read as TYPE `0x51` or leave it absent.
+
+**How (as root on the running phone — `sudo su`, password `1`):**
+
+```sh
+# SPMI bus + PMIC devices
+ls -l /sys/bus/spmi/devices/
+cat /sys/bus/spmi/devices/*/modalias 2>/dev/null
+
+# regmap dumps for each PMIC sub-device (register map = the peripheral set)
+ls /sys/kernel/debug/regmap/
+for d in /sys/kernel/debug/regmap/*/; do
+  echo "=== $d ==="; cat "$d/name" 2>/dev/null
+done
+
+# full device tree as the kernel sees it (has the spmi@200f000 children, reg/PPID)
+dtc -I fs -O dts /sys/firmware/devicetree/base 2>/dev/null | sed -n '/spmi@200f000/,/};/p'
+# (or just tar up /sys/firmware/devicetree/base and send it)
+```
+
+Paste the output, or `tar czf /tmp/dt.tgz /sys/firmware/devicetree/base` and send `dt.tgz`.
+If `dtc` isn't installed, the raw `devicetree/base` tarball is just as good.
+
+---
+
+## 3. EDL / Firehose read-back verification  —  risk: LOW–MODERATE, optional
+
+**Why:** `docs/flash_delivery_paths.md` shows the sakura Firehose programmer
+(`prog_emmc_firehose_8953_ddr.mbn`, in-repo) exposes unauthenticated `peek`/`poke` — an arbitrary
+physical read/write primitive. The **read** side is in the repo; I'd like it confirmed on your
+exact unit, and the **write** side (that a `poke` actually changes a value) proven once.
+
+> **Risk:** entering EDL (`9008`) and running a programmer is the normal flashing path, so entering
+> it and *reading* is low-risk. A `poke` **writes device memory** — only to the scratch address I
+> specify below, which is a RAM scratch region, never a partition or fuse. Please don't run any
+> write you're not comfortable with. Nothing here flashes a partition.
+
+**How (your call entirely — read-only sub-step first):**
+
+- Confirm the unit enumerates as `05c6:9008` in EDL and the in-repo programmer loads.
+- **Read check (safe):** `peek` a few bytes at a known address and compare to the existing
+  `/dev/mem` dump you already took. Tell me the address you dumped from and I'll give you the exact
+  `peek` command + expected bytes so it's a clean byte-for-byte match.
+- **Write check (optional, scratch RAM only):** a single `poke` of a known value to a scratch DDR
+  address, then `peek` it back to show it changed. I'll specify a safe scratch address and the
+  exact command pair before you run anything.
+
+If you'd rather not touch EDL at all, skip this — it's a "nice to confirm", not a blocker.
+
+---
+
+## 4. Already have — no action needed
+
+For completeness, these are in `dumps/` and verified (SHA-256 byte-identical to stock sakura):
+`sbl1.mbn`, `tz.mbn`, `emmc_appsboot.mbn`, `rpm.mbn`, `devcfg.mbn`, `keymaster64.mbn`,
+`qfprom.bin` (fuse dump), `msm8953.bootrom.bin` (PBL). I don't need these re-pulled.
+
+---
+
+## What I'll do with each
+
+- **Item 1** decides whether the id-0 resource gap is a harness model gap or real-device behaviour,
+  and unblocks the SBL1 boot-to-handoff emulation.
+- **Item 2** gives the ground-truth PMIC peripheral map so any model addition is evidence-backed
+  (no guessed register values — see the "no-ducktaping" rule in `AGENTS.md`).
+- **Item 3** turns the Firehose peek/poke lead from "proven in decompile" into "proven on this
+  device", which is the one remaining step that could upgrade it toward a real primitive.
