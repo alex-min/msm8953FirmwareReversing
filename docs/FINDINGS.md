@@ -2721,8 +2721,12 @@ returning misleading success.
         **gate-validated pointer** to a sub-function rather than re-reading a length/type from the
         buffer. No handler was found that reads a size/count from a validated S-EL0 buffer twice
         and copies on the second read. (This QSEE build stubs most syscalls.)
-      - [ ] **Still open:** a live current-task object so `--audit-syscalls` exercises the
-        post-gate copy paths (lifts the "floor" caveat); see the `[!caution]` in the attack map.
+      - [x] **Live current-task object — done.** `--audit-syscalls` now arms a synthetic task
+        (`install_fake_task`) whose permitted window covers the sentinel span, so the gate
+        `0x8658850c` accepts the sentinel pointer and gated handlers run their post-gate bodies.
+        Armed result: 16 handlers dereference a caller arg as a pointer, **all read-only
+        (`W=0`)** — no write-through a caller pointer; two (`0x8658370c`, `0x86583750`) run
+        44-word read-in loops. The floor caveat in the attack map is lifted.
 - [~] Audit every handler that touches `[x20 + N]` for anything beyond
       compare-and-write-constant. **Dynamic whole-table pass done** (`tz_lift.py
       --audit-dispatch`, see

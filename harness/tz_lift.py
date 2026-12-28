@@ -358,6 +358,22 @@ class TzLift:
         assert self.into_qsee, "build TzLift(into_qsee=True) before warm_qsee()"
         return self.run(max_insns=max_insns)
 
+    def install_fake_task(self, lo, hi, perm=0xFFFFFFFFFFFFFFFF, task=0x46000000):
+        """Synthesise a current-task object so the shared gate `0x8658850c` accepts
+        a pointer in [lo, hi). The gate reads the task at `[0x86615000+0x6e0]` and
+        checks the pointer against a window table at task+0x278 via `0x865884a8`:
+        each 0x28-byte entry holds base(+0x8), size(+0x10), perm(+0x18); a pointer
+        passes if perm matches and base <= ptr, ptr+size <= base+size. One entry
+        covering [lo, hi) with all perms lets gated handlers proceed past the gate
+        so `--audit-syscalls` can exercise their post-gate bodies."""
+        self._map(task, 0x1000)
+        base = task + 0x278
+        self.uc.mem_write(base + 0x08, struct.pack("<Q", lo))
+        self.uc.mem_write(base + 0x10, struct.pack("<Q", hi - lo))
+        self.uc.mem_write(base + 0x18, struct.pack("<Q", perm))
+        self._map(0x86615000, 0x1000)
+        self.uc.mem_write(0x86615000 + 0x6E0, struct.pack("<Q", task))
+
     def probe_syscall(self, selector, disp=QSEE_SYSCALL_DISP, max_insns=80000):
         """Enter the QSEE syscall dispatcher with w0=selector and x1 pointing at a
         sentinel-filled argument block, on an already-warmed machine. Report which
@@ -499,7 +515,13 @@ def audit_syscalls(path, max_insns=80000, warm_insns=2_000_000):
     stop = lift.warm_qsee(max_insns=warm_insns)
     pc = lift.uc.reg_read(A.UC_ARM64_REG_PC)
     print(f"   warmed into QSEE: stop={stop!r} pc={pc:#x}"
-          f"{' (park)' if pc == QSEE_PARK else ''}\n")
+          f"{' (park)' if pc == QSEE_PARK else ''}")
+    # Arm a current-task object whose permitted window covers the sentinel span, so
+    # gated handlers pass the gate 0x8658850c on a sentinel pointer and run their
+    # post-gate bodies (lifts the parked-state "floor"; see attack_surface_map.md).
+    lift.install_fake_task(TzLift.SENTINEL_BASE,
+                           TzLift.SENTINEL_BASE + TzLift.SENTINEL_SPAN)
+    print("   armed a current-task object (gate window = sentinel span)\n")
     # Enumerate real selectors from both jump tables (skip the default/error target,
     # taken as the value that recurs most across a table).
     selectors = []

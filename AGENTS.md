@@ -35,8 +35,12 @@ All research notes live in `docs/`.
   `--audit-syscalls` is the same idea one EL down: it warms into the QSEE S-EL1 park, then enters
   the QSEE syscall dispatcher `0x86582c70` once per real selector (selectors are **negative** —
   `table[w0+bias]`, TABLE2 `w0=i-0x79`, TABLE1 `w0=i-0xfc`) with `x1`/`x19` at a sentinel arg
-  block, flagging any handler that follows a caller word as a pointer (all 72 read only scalars;
-  none deref a caller pointer — a floor, since the parked gate rejects before the copy bodies).
+  block, flagging any handler that follows a caller word as a pointer. It **arms a synthetic
+  current-task object** (`install_fake_task`: a window table at `task+0x278`, entries
+  `(base@+0x8,size@+0x10,perm@+0x18)` checked by `0x865884a8`, stored at `[0x86615000+0x6e0]`)
+  covering the sentinel span, so the gate `0x8658850c` accepts the sentinel pointer and gated
+  handlers run their post-gate bodies: 16 then deref a caller arg as a pointer, **all read-only
+  (`W=0`)** — no write-through a caller pointer (two run 44-word read-in loops).
   Results in the EL3 strategy note, "Userspace lift results", the attack-surface map "Dynamic
   cross-check: the `--audit-syscalls` sweep", and FINDINGS "PBL emulation harness: first runs" /
   the Next-steps success block.

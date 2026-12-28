@@ -364,14 +364,24 @@ reads six words at `+0x0..+0x28`), and **not one dereferences a caller-supplied 
 pointer** — the dynamic confirmation of the static taint pass. The five/six selectors that read
 no arg are the log-and-return / tiny stubs (`−50 → 0x8658466c`, `−1/−2/−3`, `−246/−244`).
 
-> [!caution]
-> This is a **floor**, not a clearance. In the parked state the gate's current-task window
-> (`[0x86615000 + 0x6e0]`) is unset, so gated handlers reject the sentinel pointer at
-> `0x8658850c` and bail before any copy path — which is also why a sentinel pointer could never
-> pass the gate here. So the sweep proves the key property (no handler dereferences a TA word
-> *before* the gate) but cannot exercise the post-gate copy bodies; the size-mismatch / TOCTOU
-> residuals above still need the static continuation walk. Establishing a live current-task
-> object so gated bodies run is the next harness step.
+> [!note]
+> The original floor caveat (below) is now lifted. `--audit-syscalls` **arms a synthetic
+> current-task object** (`install_fake_task`) whose permitted window covers the sentinel span,
+> so the gate `0x8658850c` *accepts* the sentinel pointer and gated handlers run their post-gate
+> bodies. Armed result: **16 handlers dereference a caller arg as a pointer, every one
+> read-only (`W = 0`)** — none writes back through a caller-controlled pointer. Two
+> (`−0x2b → 0x8658370c`, `−0x2a → 0x86583750`) run 44-word read loops (genuine copy-in bodies,
+> now exercised); the rest read 1–3 words. So the post-gate surface is read-in only: no
+> write-through primitive, and no handler re-reads a size from the buffer to drive a second
+> larger copy (consistent with the static size-mismatch result). The gate window structure is a
+> table at `task+0x278` of 0x28-byte `(base@+0x8, size@+0x10, perm@+0x18)` entries, checked by
+> `0x865884a8` (`base <= ptr && ptr+size <= base+size && perm matches`).
+>
+> Original floor caveat (superseded):
+> In the parked state the gate's current-task window (`[0x86615000 + 0x6e0]`) is unset, so gated
+> handlers reject the sentinel pointer at `0x8658850c` and bail before any copy path. So the
+> sweep proves the key property (no handler dereferences a TA word *before* the gate) but cannot
+> exercise the post-gate copy bodies.
 
 ### The arg block is an S-EL1 snapshot: TOCTOU and continuation-reread closed
 
