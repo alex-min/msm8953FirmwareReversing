@@ -107,6 +107,10 @@ Where notes disagree, `docs/FINDINGS.md` wins — it carries the later correctio
   would use `dumps/tz.mbn`.
 - Unicorn 2 hands unmapped hooks the raw `uc_mem_type` enum: **19/20/21** =
   read/write/fetch, not 1/2/3.
+- In a `UC_HOOK_MEM_READ` callback the `value` argument is **not** the data being
+  read (it is meaningful only for writes); to see what a read returns, call
+  `uc.mem_read(addr, size)` inside the hook. Misreading this once produced a wrong
+  "flag reads back 0" claim (FINDINGS, the PMIC translate correction).
 - The "ghost walk" (every branch after `0x110478` falling through, no register
   effect, hooks reporting ROM PCs while nothing executes) was a **Unicorn artifact,
   not a PBL finding**: QEMU 2.x adds FCSEIDR (`mcr p15,0,r0,c13,c0,0`, the first
