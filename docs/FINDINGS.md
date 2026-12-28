@@ -2360,6 +2360,27 @@ indirectly (function pointer).
 > `0x0806cf28[0..1]` on a device that enumerates, i.e. model the PM8953 peripheral(s) whose probe
 > registers those resources. A localized reversing task, not a guess.
 
+> [!note]
+> **Resolved — the registration gate is `PERPH_TYPE == 0x51`, and seeding it populates the
+> table.** The registration function (`0x080419c0`) loops `id=0..6`, SPMI-reads each peripheral's
+> ID block (`0x0803baa8`, 4 bytes at addr `0x102` = periph 1 reg 2), and at `0x08041a10` does
+> `cmp r0, #0x51` on the **TYPE byte (reg 0x04)** — it registers the resource into `0x0806cf28`
+> (12-byte stride: SUBTYPE at `+0`, rev at `+4`) **only if TYPE == 0x51**; otherwise it skips. So
+> `0x51` is not a guess — it is the literal the firmware compares against. The earlier crude A/B
+> failed because its word `0x00011063` put `0x01` (not `0x51`) in the TYPE byte. Re-running with
+> an ID block whose TYPE byte is `0x51` (`scratchpad/type51.py`, RDATA0 = `0x01510000`) makes the
+> registration fire: `0x0806cf28[0..5]` becomes `{0,2,4,6,8,0xa}` (valid `< 0xe` ids), the
+> translate `0x0803c774` now succeeds, and SBL1 **advances past this wall**.
+>
+> It then hits the **next** resource lookup — `0x0803e3b8` returns error `0x16` (→ `0x2c`) — so
+> PMIC init is a **cascade of resource tables**, each gated on its own PMIC read/registration.
+> A faithful fix is a stateful PM8953 model in `spmi.py`: decode the arbiter command word
+> (chnls block `+0`) to `(sid, periph, reg)` and return the real PM8953 register value in RDATA0
+> — returning `0x51` for *every* read would be a blanket hack (every peripheral would claim type
+> `0x51`), so it is deliberately **not** added yet. The map is sourceable
+> (`../linux/.../pm8953.dtsi` + qpnp type/subtype values + the firmware's demanded `0x51`); the
+> cascade makes it a multi-subsystem effort, so it stays the documented frontier.
+
 How the status register was found (the trail that resolved it): a range-limited PC-ring trace
 (hook on `0x08017000..0x0804f000`, dumped at the first `0x08017db4`) showed the busy path runs the
 **static diagnostics collector `0x0802dd2a`** (copies SPMI state into a report struct, then
