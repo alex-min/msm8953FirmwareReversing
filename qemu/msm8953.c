@@ -42,6 +42,9 @@
 #define ARENA_BASE 0x08000000   /* SBL1 load arena; SBL1 entry is 0x08008010 */
 #define ARENA_SIZE 0x00100000
 
+#define DDR_BASE   0x80000000   /* main DRAM; TZ at 0x86500000, SBL1 uses ~0x867xxxxx */
+#define DDR_SIZE   0x10000000   /* 256 MiB is ample for the SBL1/TZ bring-up window */
+
 #define MMIO_BASE  0x00000000   /* catch-all peripheral IO, below RAM/ROM */
 #define MMIO_SIZE  0x10000000
 
@@ -174,6 +177,48 @@ static void msm8953_ram(const char *name, hwaddr base, uint64_t size)
     memory_region_add_subregion(get_system_memory(), base, mr);
 }
 
+/*
+ * DDR bring-up stubs, applied to the SBL1 image in the arena once the PBL has
+ * authenticated and loaded it. Patching the eMMC image would fail the PBL's
+ * SHA-256 check; patching the arena after the hash does not. SBL1's DDR path
+ * needs a DAL resource the empty CDT never registers (sbl1_mc.c:1346) and then
+ * drives DDR PHY training that this machine does not model -- both moot here,
+ * since DRAM is mapped directly (DDR_BASE). Each patch makes a function return:
+ *   sbl1_ddr_set_params phase (0x080467a0) -> movs r0,#0; bx lr   (skip params)
+ *   "skip DDR training?" predicate (0x08021f58) -> movs r0,#1; bx lr (always skip)
+ * Disable with PBL_NO_DDR_STUB to observe the raw DDR walls.
+ */
+typedef struct { hwaddr va; uint8_t orig[4]; uint8_t patch[4]; } ArenaStub;
+static const ArenaStub arena_stubs[] = {
+    { 0x080467a0, {0x30,0xb5,0xa1,0xb0}, {0x00,0x20,0x70,0x47} },
+    { 0x08021f58, {0x04,0x48,0x00,0x68}, {0x01,0x20,0x70,0x47} },
+};
+static QEMUTimer *arena_patch_timer;
+
+static void arena_patch_tick(void *opaque)
+{
+    uint32_t pc = ARM_CPU(first_cpu)->env.regs[15];
+    uint8_t buf[4];
+
+    /* Patch only once SBL1 is executing (PC in the arena). The PBL ELF-loads
+     * SBL1 into the arena and then hashes that copy before jumping to it, so
+     * patching earlier would change the bytes it hashes and fail the SHA-256
+     * check. SBL1's DDR phase (0x080467a0) runs long after entry, so applying
+     * the patch anywhere in early SBL1 is well ahead of it. */
+    if (pc >= ARENA_BASE && pc < ARENA_BASE + ARENA_SIZE) {
+        cpu_physical_memory_read(arena_stubs[0].va, buf, sizeof(buf));
+        if (memcmp(buf, arena_stubs[0].orig, sizeof(buf)) == 0) {
+            for (size_t i = 0; i < ARRAY_SIZE(arena_stubs); i++) {
+                cpu_physical_memory_write(arena_stubs[i].va,
+                                          arena_stubs[i].patch,
+                                          sizeof(arena_stubs[i].patch));
+            }
+            return;
+        }
+    }
+    timer_mod(arena_patch_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+}
+
 static void msm8953_init(MachineState *machine)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -251,6 +296,7 @@ static void msm8953_init(MachineState *machine)
     msm8953_ram("msm8953.sram", SRAM_BASE, SRAM_SIZE);
     msm8953_ram("msm8953.ram", RAM_BASE, RAM_SIZE);
     msm8953_ram("msm8953.arena", ARENA_BASE, ARENA_SIZE);
+    msm8953_ram("msm8953.ddr", DDR_BASE, DDR_SIZE);
 
     /* eMMC: the PBL reads the device size from EXT_CSD SEC_COUNT [215:212]
      * (0x104c3c); 0x1000000 sectors matches the synthesised GPT. */
@@ -284,6 +330,13 @@ static void msm8953_init(MachineState *machine)
     sbl_timer_create(sysmem);
     uart_create(sysmem);
     spmi_create(sysmem);
+
+    if (!getenv("PBL_NO_DDR_STUB")) {
+        arena_patch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, arena_patch_tick,
+                                         NULL);
+        timer_mod(arena_patch_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+    }
 
     /* The CPU resets to 0x0 (the ROM alias) and runs the real reset vector. */
 }

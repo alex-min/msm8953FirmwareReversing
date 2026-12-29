@@ -2863,6 +2863,39 @@ DRAM with host memory, so DDR PHY training is physically moot here; the practica
 modelling real DDR. Next step: disassemble `0x0802407c`/`0x08023630` to learn what class of
 resource `0x1b` is, and where the table at `0x0805ea6c` is populated.
 
+### DDR stubbed: SBL1 clears DDR and reaches USB init (2026-12-29)
+
+~research #sbl1 #ddr #qemu
+
+Per the decision to **push past DDR** (training is physically moot — QEMU backs DRAM with host
+memory), DDR is now stubbed in the QEMU machine and SBL1 runs past it. Two findings drove it:
+
+1. **The machine mapped no DRAM.** Regions covered the low SBL1 arena (`0x08000000`, 1 MiB) but
+   nothing at the DDR base `0x80000000`; SBL1's post-DDR memory ops (e.g. a copy/test loop on a
+   DDR address like `0x86768000`) spun on the catch-all MMIO. Fix: `msm8953.c` now maps a
+   `msm8953.ddr` RAM region at `DDR_BASE 0x80000000`, `DDR_SIZE 0x10000000` (256 MiB; covers TZ at
+   `0x86500000`).
+2. **Two SBL1 patches skip the DDR work that can't run here** (applied to the arena *after* the
+   PBL's SHA-256 auth — patching the eMMC image fails auth; see the arena-patch note below):
+   - `0x080467a0` `sbl1_ddr_set_params` phase → `movs r0,#0; bx lr`. It otherwise dies at
+     `sbl1_mc.c:1346` needing DAL resource `0x1b` the empty CDT never registers.
+   - `0x08021f58` "skip DDR training?" predicate (reads a config word, tests bit `0x10`) →
+     `movs r0,#1; bx lr`, so SBL1's own gates skip both the DDR sanity test and DDR training
+     (`railway_aggregator.c`, DDR PHY — unmodelled).
+
+**Arena-patch mechanism (`msm8953.c`).** A `QEMU_CLOCK_VIRTUAL` timer polls every 1 ms; once the
+CPU PC is in the arena (SBL1 executing = auth already passed) and the `set_params` prologue reads
+back unmodified, it writes both patches once and stops. Patching on the "bytes present" signature
+alone fired too early (before the PBL hashed the arena copy) and failed auth — the PC-in-arena
+gate is the fix. Disable with `PBL_NO_DDR_STUB` to see the raw DDR walls. The earlier
+misdiagnoses (resource `0x1b` as the fatal point; a `0x1b`/"unallocated periph" chain) are
+void — real gdb (`gdb-multiarch`) backtraces and a watchpoint corrected them.
+
+**Result.** `sbl1_ddr_set_params` error gone; SBL1 runs `pm_driver_init` ("charger module absent,
+it's by design if using external charger"), `clock_init` (logs `Error code 1000052 at
+sbl1_hw.c:861` but continues), then `usb:init` and spins logging **`usb:No PMI`** — the next wall,
+a USB/charger-detection loop, unrelated to DDR.
+
 ### What the PBL actually reads from the fuses (consumption trace, 2026-12-27)
 
 With the real fuses loaded, a read-hook over the whole fuse region `0x000A0000`–`0x000A6FFF`
