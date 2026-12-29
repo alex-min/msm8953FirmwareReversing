@@ -21,6 +21,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "hw/boards.h"
 #include "hw/arm/boot.h"
 #include "hw/loader.h"
@@ -69,6 +70,9 @@ typedef struct {
 
 /* Crypto engine (SHA-256) that authenticates SBL1 (ported from crypto.py). */
 #include "crypto.h"
+
+/* Free-running timer frame for SBL1's busy-wait delays (ported from timer.py). */
+#include "sbl_timer.h"
 
 #define CLK_OFF       0x80000000u  /* CBCR bit31: branch halted */
 #define CMD_UPDATE    0x00000001u  /* CMD_RCGR bit0: config not yet taken */
@@ -271,6 +275,7 @@ static void msm8953_init(MachineState *machine)
     }
 
     crypto_create(sysmem);
+    sbl_timer_create(sysmem);
 
     /* The CPU resets to 0x0 (the ROM alias) and runs the real reset vector. */
 }
