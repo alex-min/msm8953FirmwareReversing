@@ -29,8 +29,8 @@
 #define ARB_CHNLS_BASE   0x02400000u
 #define ARB_OBSRVR_BASE  0x02c00000u
 #define ARB_CHAN_STRIDE  0x8000
-#define ARB_REGION_SIZE  0x00200000u   /* covers 64 channels per region */
-#define ARB_MAX_APID     64
+#define ARB_REGION_SIZE  0x00400000u   /* covers 128 channels per region */
+#define ARB_MAX_APID     128           /* SBL1 allocates up to apid 82 */
 
 #define ARB_CMD    0x00
 #define ARB_STATUS 0x08
