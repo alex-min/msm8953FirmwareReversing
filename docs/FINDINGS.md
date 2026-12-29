@@ -2771,7 +2771,7 @@ bits 0/1 — most tractable with a write-watchpoint on `0x08070b7c` (a gdbstub s
 is the QEMU equivalent of the Unicorn harness's per-PC hooks). Then add that `(periph,reg)→value`
 entry and let the console confirm the boot advances.
 
-### pm_device_init cleared; charger now walls on unallocated PMI8940 periphs (2026-12-29)
+### pm_device_init fully cleared; SBL1 reaches DDR init (2026-12-29)
 
 ~research #spmi #charger #sbl1
 
@@ -2811,6 +2811,32 @@ USB_CHGPTH `0x12` and MISC `0x14` on SID 2 — **not in the allocated set** → 
 > model was committed for the status read because the exact register is not yet identified; the
 > committed progress is the `(sid,register)` responder, the register writeback store, and the
 > periph-`0x70` FIFO (verify `0x26` mismatch: `0x2f`→`0x09`).
+
+> [!warning]
+> **Corrected (and solved).** The two claims above — that `0x8017bd8` returns `0x1b` and that the
+> charger probes *unallocated* periphs `0x10/0x12/0x14` — are **wrong**. Using real gdb
+> (`gdb-multiarch`, set up this session) instead of the raw RSP client gave backtraces and a
+> hardware watchpoint that corrected the chain:
+>
+> 1. The 83 map-lookup "misses" are the benign **registration first-touch** of each allocated
+>    periph (lookup miss → caller adds it), not errors. The charger never looks up
+>    `0x10/0x12/0x14`.
+> 2. The write-ready flag `0x0805f08c` **is** set to `1` (watchpoint caught the write at
+>    `0x0803b9d8`); the earlier HW-breakpoint run that "proved" it was never set was a Thumb
+>    breakpoint-placement artifact. So the charger passes the flag gate and fails at the real
+>    transaction `0x08018a44`, which returns **`1` (bus-busy)**, not `0x1b`.
+> 3. The failing write is **sid 2 (PMI8940), periph `0x78`, reg `0x46`**, which maps to **apid 64**
+>    (max allocated apid is 82). The arbiter chnls/obsrvr `MemoryRegion`s only spanned 64 channels
+>    (`0x200000`), so the pre-issue STATUS read for apid ≥ 64 fell past the region end onto the
+>    catch-all MMIO returning 0 → bit0 clear → bus-busy → `9`.
+>
+> **Fix:** enlarge each region and the per-channel state arrays to 128 channels (`ARB_REGION_SIZE`
+> `0x400000`, `ARB_MAX_APID` 128), still clear of the obsrvr base `0x02c00000`. Zero bus-busy;
+> `pm_device_init` completes (`Delta`). The config-DB / status-register theory in the `[!caution]`
+> above is void. SBL1 now advances through `pm_led_default_led_enable`, `usb hs_phy`
+> (`PLL lock failed`, not yet investigated), `boot_flash_init`, `boot_config_data_table_init`
+> (CDT v3, Platform ID 11), and halts in **DDR init: `Error code 1000001 at sbl1_mc.c Line 1346`**
+> (`sbl1_ddr_set_params`) — the next wall.
 
 ### What the PBL actually reads from the fuses (consumption trace, 2026-12-27)
 
