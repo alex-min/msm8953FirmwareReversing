@@ -14,6 +14,8 @@ BUILD="$QEMU_SRC/build-msm8953"
 
 cp "$HERE/msm8953.c" "$QEMU_SRC/hw/arm/msm8953.c"
 cp "$HERE/gcc_regs.h" "$QEMU_SRC/hw/arm/gcc_regs.h"
+cp "$HERE/sdc.h" "$QEMU_SRC/hw/arm/sdc.h"
+cp "$HERE/crypto.h" "$QEMU_SRC/hw/arm/crypto.h"
 
 # Register the machine (idempotent).
 MESON="$QEMU_SRC/hw/arm/meson.build"

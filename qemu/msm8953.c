@@ -64,6 +64,12 @@ typedef struct {
 /* GCC branch/RCG/PLL register tables, generated from the kernel driver. */
 #include "gcc_regs.h"
 
+/* SDC/eMMC controller + card + synthesised GPT disk (ported from sdc.py). */
+#include "sdc.h"
+
+/* Crypto engine (SHA-256) that authenticates SBL1 (ported from crypto.py). */
+#include "crypto.h"
+
 #define CLK_OFF       0x80000000u  /* CBCR bit31: branch halted */
 #define CMD_UPDATE    0x00000001u  /* CMD_RCGR bit0: config not yet taken */
 #define CMD_ROOT_EN   0x00000002u  /* CMD_RCGR bit1: root enable */
@@ -235,6 +241,36 @@ static void msm8953_init(MachineState *machine)
     msm8953_ram("msm8953.sram", SRAM_BASE, SRAM_SIZE);
     msm8953_ram("msm8953.ram", RAM_BASE, RAM_SIZE);
     msm8953_ram("msm8953.arena", ARENA_BASE, ARENA_SIZE);
+
+    /* eMMC: the PBL reads the device size from EXT_CSD SEC_COUNT [215:212]
+     * (0x104c3c); 0x1000000 sectors matches the synthesised GPT. */
+    stl_le_p(sdc_ext_csd + 212, GPT_SECTORS);
+
+    /* Load SBL1 and place it at the xbl partition's first LBA, exactly as the
+     * harness's `--emmc-part dumps/sbl1.mbn:0x8000`. Gitignored firmware; path
+     * overridable via PBL_SBL1. Absent -> the PBL finds no image and (as on
+     * real silicon with no boot media) drops to Sahara. */
+    {
+        const char *sbl1_path = getenv("PBL_SBL1");
+        uint8_t *sbl1 = NULL;
+        size_t sbl1_len = 0;
+        gchar *data = NULL;
+        gsize len = 0;
+        if (!sbl1_path) {
+            sbl1_path = "dumps/sbl1.mbn";
+        }
+        if (g_file_get_contents(sbl1_path, &data, &len, NULL)) {
+            sbl1 = (uint8_t *)data;
+            sbl1_len = len;
+        } else {
+            warn_report("SBL1 '%s' not found -- PBL will drop to Sahara",
+                        sbl1_path);
+        }
+        sdc_create(sysmem, 0x07824000, "msm8953.sdc1", true, sbl1, sbl1_len);
+        sdc_create(sysmem, 0x07864000, "msm8953.sdc2", false, NULL, 0);
+    }
+
+    crypto_create(sysmem);
 
     /* The CPU resets to 0x0 (the ROM alias) and runs the real reset vector. */
 }

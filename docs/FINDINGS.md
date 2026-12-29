@@ -2666,32 +2666,38 @@ through zero memory off the end of the ROM. On real ARMv7/v8 only bits 31:25 cou
 zero, so the write is an identity — `qemu/msm8953.c` loads the ROM itself (not `load_image_mr`,
 which fills the region at reset, after `machine_init`) and NOPs that word to `mov r0,r0`.
 
-**Status:** the PBL now executes its **full** hardware-init path under QEMU and runs ~1.16M real
-instructions before dropping to emergency download. Verified via `-d exec`:
+**SDC/eMMC + crypto are real models, not stubs** (`qemu/sdc.h`, `qemu/crypto.h`, ported from
+`sdc.py`/`crypto.py`). The SDC controller (SDCC1 `0x07824000`, SDCC2 `0x07864000`) answers the
+PBL's eMMC command/data driver (`0x108d74`/`0x1099ec`) from a card backed by a **synthesised GPT
+disk** — primary + backup headers with correct CRC-32s, an `xbl` partition entry (type GUID
+`2cbaa0de…`) at LBA `0x8000` — and serves `dumps/sbl1.mbn` from that LBA (`PBL_SBL1` overrides;
+absent → the PBL drops to Sahara, as real silicon does with no boot media). The crypto engine
+(`0x0073a000`, qce v5) runs a real SHA-256 per segment into the `AUTH_IV` registers, chaining
+across GOs and padding on `AUTH_LAST`, so SBL1's signature hash matches and the auth passes.
+
+**Status: the PBL fully boots to SBL1 under QEMU.** Verified via `-d exec` (~9M instructions PBL,
+then SBL1 running):
 
 | milestone | PC | reached |
 |-----------|----|---------|
 | reset entry | `0x00100094` | ✓ |
 | bit5 full-init path | `0x00105910` | ✓ |
-| stage-2 entry | `0x001100a4` | ✓ |
-| MMU/cache disable | `0x00110004` | ✓ |
-| clock/PLL bring-up (`0x11643c` RCG programmer) | `0x00116xxx` | ✓ (was the wall; now cleared) |
-| FCSE `mcr` (NOPed) | `0x0011047c` | ✓ (no longer sleds) |
-| Sahara entry | `0x00105fb8` | ✓ |
-| DWC3 USB event pump (`GEVNTCOUNT` `0x0700c40c`) | `0x001137bc` | ✓ (current park) |
+| stage-2 entry / MMU-cache disable | `0x001100a4` / `0x00110004` | ✓ |
+| clock/PLL bring-up (`0x11643c` RCG programmer) | `0x00116xxx` | ✓ |
+| FCSE `mcr` (NOPed) | `0x0011047c` | ✓ (no sled) |
+| eMMC command / data driver | `0x00108d74` / `0x001099ec` | ✓ (21 cmds, GPT read, SBL1 loaded) |
+| crypto init / hash (`major==5`, 11 SHA ops) | `0x00100f40` / `0x0010b3d0` | ✓ (auth passes) |
+| **SBL1 entry** | **`0x08008010`** | **✓** |
 
-With **no eMMC modelled and no SBL1 image supplied**, the PBL finds no bootable image and does
-exactly what real silicon does: it enters **Sahara** (`pbl_sahara.c`) and spins the DWC3 USB event
-loop — read the GEVNTCOUNT low 16 bits at `0x0700c40c`, process 4-byte events, ack by writing 4 —
-waiting for a USB host. No error is logged (`0x103e8c` PBL-LOG writer never fires), so this is the
-normal emergency-download wait, not a crash.
+It does **not** drop to Sahara (`0x00105fb8` / DWC3 loop `0x001137bc` never run). After the handoff
+SBL1 runs ~8M instructions and parks at `0x0802738e` — the microsecond busy-wait delay loop that
+reads the free-running timer at `0x0b021000`.
 
-**Next walls, in order, to reach SBL1 entry `0x08008010`:** (1) model the **SDC/eMMC** controller
-(port `sdc.py`: SDCC1 `0x07824000`, the register table at `0x10d29c`, GPT + `EXT_CSD` sizing) and
-feed `dumps/sbl1.mbn` so the PBL loads SBL1 instead of dropping to Sahara; (2) model the **crypto
-engine** (port `crypto.py`: qce v5 at `0x0073a000`, SHA-256) so SBL1 authenticates and the PBL
-jumps to `0x08008010`. Each is the same port-a-model/clear-a-wall loop, now proven twice in QEMU
-(clocks, FCSE). The Unicorn harness stays on `master` as the reference until the QEMU path matches it.
+**Next (now SBL1 bring-up, no longer PBL):** port the remaining harness peripheral models that SBL1
+needs — the free-running **timer** (`timer.py`, `0x0b021000`, so the delay loop at `0x0802738e`
+elapses), then **UART** (`uart.py`), **SPMI** (`spmi.py`) and **PM8953** (`pm8953.py`) for
+`pm_device_init`. Same port-a-model/clear-a-wall loop, now proven five times in QEMU (clocks, FCSE,
+SDC, crypto, GPT). The Unicorn harness stays on `master` as the reference.
 
 ### What the PBL actually reads from the fuses (consumption trace, 2026-12-27)
 
