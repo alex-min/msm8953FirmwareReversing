@@ -43,9 +43,49 @@ typedef struct {
     uint32_t ppid[ARB_MAX_APID];      /* CHNL[apid] map value SBL1 programmed */
     uint8_t  last_reg[ARB_MAX_APID];  /* reg byte of the last CMD per channel */
     uint32_t rdata[ARB_MAX_APID];     /* data the last read produced */
+    uint32_t wdata[ARB_MAX_APID];     /* WDATA0 staged for the next write CMD */
+    uint8_t  wvalid[ARB_MAX_APID];    /* WDATA0 written since the last CMD */
+    uint8_t  bc[ARB_MAX_APID];        /* byte count-1 of the last CMD */
+    uint32_t p70_fifo[512];           /* periph 0x70 write(0x48)/read(0x4c) FIFO */
+    int      p70_head, p70_tail;
 } Arb;
 
 static Arb arb_state;
+
+/*
+ * Register writeback store, keyed by (sid<<16)|(periph<<8)|reg. SBL1's SMBCHG
+ * charger init (pm_app_smbchg.c, 0x803fc64) programs PMI8940 rails and then
+ * reads registers back to verify; an arbiter that drops written data and reads 0
+ * fails that verify and pm_device_init returns 0x2f (fatal at sbl1_hw.c:724).
+ * Persisting written bytes -- a faithful PMIC-register model -- lets the readback
+ * match. Reads overlay the store on top of the pm_reg defaults.
+ */
+#define REG_STORE_MAX 8192
+static struct { uint32_t key; uint8_t val; } reg_store[REG_STORE_MAX];
+static int reg_store_n;
+
+static int reg_store_find(uint32_t key)
+{
+    for (int i = 0; i < reg_store_n; i++) {
+        if (reg_store[i].key == key) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void reg_store_put(uint32_t key, uint8_t val)
+{
+    int i = reg_store_find(key);
+    if (i < 0) {
+        if (reg_store_n >= REG_STORE_MAX) {
+            return;
+        }
+        i = reg_store_n++;
+        reg_store[i].key = key;
+    }
+    reg_store[i].val = val;
+}
 
 /*
  * PMIC register responder, keyed by (SID, addr) where addr = periph<<8 | reg.
@@ -88,6 +128,10 @@ static uint32_t pm_reg(uint32_t sid, uint32_t addr)
     if (addr == 0x0804) {
         return 0x01;  /* periph 8 reg 4, any SID */
     }
+    if (getenv("PBL_PM_UNMAPPED")) {
+        fprintf(stderr, "pm_reg UNMAPPED sid=%u periph=%#x reg=%#x (addr=%#06x)\n",
+                sid, (addr >> 8) & 0xff, addr & 0xff, addr);
+    }
     return 0;
 }
 
@@ -116,15 +160,33 @@ static uint64_t arb_read(void *opaque, hwaddr off, unsigned size)
              * and the completion poll (0x0804e55c) wants bit0 set, bits 1-3 clear.
              * An instant-completion arbiter holds it high. */
             v = ARB_STATUS_DONE;
-        } else if (reg == ARB_RDATA0 && apid < ARB_MAX_APID) {
+        } else if ((reg == ARB_RDATA0 || reg == ARB_RDATA1) && apid < ARB_MAX_APID) {
             uint32_t ppid = (arb_state.ppid[apid] >> 8) & 0xfff;
             uint32_t sid = (ppid >> 8) & 0xf;
             uint32_t periph = ppid & 0xff;
-            uint32_t a = (periph << 8) | arb_state.last_reg[apid];
-            v = pm_reg(sid, a);
-            arb_state.rdata[apid] = v;
-        } else if (reg == ARB_RDATA1 && apid < ARB_MAX_APID) {
-            v = 0;  /* all modelled register values fit in RDATA0 */
+            uint32_t r0 = arb_state.last_reg[apid] + (reg == ARB_RDATA1 ? 4 : 0);
+            if (reg == ARB_RDATA0 && periph == 0x70 && (r0 & 0xff) == 0x4c) {
+                /* periph 0x70 FIFO read port: pop what reg 0x48 queued, so the
+                 * charger's write-all-then-read-all verify (0x803e258) matches. */
+                if (arb_state.p70_head != arb_state.p70_tail) {
+                    v = arb_state.p70_fifo[arb_state.p70_head];
+                    arb_state.p70_head = (arb_state.p70_head + 1) % 512;
+                }
+                arb_state.rdata[apid] = v;
+                arb_trace("R", addr, v);
+                return v;
+            }
+            v = pm_reg(sid, (periph << 8) | (r0 & 0xff));
+            for (int b = 0; b < 4; b++) {  /* overlay any written-back bytes */
+                uint32_t key = (sid << 16) | (periph << 8) | ((r0 + b) & 0xff);
+                int i = reg_store_find(key);
+                if (i >= 0) {
+                    v = (v & ~(0xffu << (8 * b))) | ((uint32_t)reg_store[i].val << (8 * b));
+                }
+            }
+            if (reg == ARB_RDATA0) {
+                arb_state.rdata[apid] = v;
+            }
         }
     }
     arb_trace("R", addr, v);
@@ -145,8 +207,34 @@ static void arb_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     } else if (base == ARB_CHNLS_BASE || base == ARB_OBSRVR_BASE) {
         uint32_t apid = off / ARB_CHAN_STRIDE;
         uint32_t reg = off % ARB_CHAN_STRIDE;
-        if (reg == ARB_CMD && apid < ARB_MAX_APID) {
+        if (reg == ARB_WDATA0 && apid < ARB_MAX_APID) {
+            arb_state.wdata[apid] = v;       /* staged write payload */
+            arb_state.wvalid[apid] = 1;
+        } else if (reg == ARB_CMD && apid < ARB_MAX_APID) {
             arb_state.last_reg[apid] = (v >> 4) & 0xff;  /* fmt_cmd_v2 reg byte */
+            arb_state.bc[apid] = v & 7;                  /* byte count - 1 */
+            if (arb_state.wvalid[apid]) {
+                /* A write CMD (WDATA0 staged): persist the bytes so a later
+                 * readback returns what was written. */
+                uint32_t ppid = (arb_state.ppid[apid] >> 8) & 0xfff;
+                uint32_t sid = (ppid >> 8) & 0xf;
+                uint32_t periph = ppid & 0xff;
+                uint32_t r0 = (v >> 4) & 0xff;
+                if (periph == 0x70 && r0 == 0x48) {
+                    /* FIFO write port: queue the word for the reg 0x4c read side. */
+                    int nt = (arb_state.p70_tail + 1) % 512;
+                    if (nt != arb_state.p70_head) {
+                        arb_state.p70_fifo[arb_state.p70_tail] = arb_state.wdata[apid];
+                        arb_state.p70_tail = nt;
+                    }
+                } else {
+                    for (int b = 0; b <= (int)(v & 7); b++) {
+                        reg_store_put((sid << 16) | (periph << 8) | ((r0 + b) & 0xff),
+                                      (arb_state.wdata[apid] >> (8 * b)) & 0xff);
+                    }
+                }
+                arb_state.wvalid[apid] = 0;
+            }
         }
     }
     arb_trace("W", addr, v);
