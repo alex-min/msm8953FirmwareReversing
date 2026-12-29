@@ -2863,6 +2863,46 @@ DRAM with host memory, so DDR PHY training is physically moot here; the practica
 modelling real DDR. Next step: disassemble `0x0802407c`/`0x08023630` to learn what class of
 resource `0x1b` is, and where the table at `0x0805ea6c` is populated.
 
+### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
+
+~research #sbl1 #pmic #pmi8950 #usb
+
+The device's secondary PMIC is **PMI8950** (SBL1 strings `PMI8950` at `0x80086e5`+, SUBTYPE
+`0x11`; the main PMIC is PM8953, SUBTYPE `0x16`). The model's old `pm_revid` answered only the
+4-byte ID-block word at reg `0x02`. Fixed (`qemu/spmi.h`, `pm_reg`): model the full revid
+peripheral (periph `0x01`, bytes `{DIG_MINOR, DIG_MAJOR, ANA_MINOR, ANA_MAJOR, TYPE=0x51,
+SUBTYPE}` at regs `0x00..0x05`, per kernel `qcom-spmi-pmic` `PMIC_TYPE=0x104`/`PMIC_SUBTYPE=0x105`)
+so a word read at any reg R returns bytes `[R..R+3]`. Covers both SIDs of each PMIC (0/1 = PM8953,
+2/3 = PMI8950). This serves the single-byte TYPE (`0x104`) / SUBTYPE (`0x105`) reads the USB
+PMI-detect path makes, not just the enum's 4-byte read.
+
+**But that alone does not clear `usb:No PMI`.** gdb traced the loop precisely:
+
+- The loop is `0x08044618: bl 0x08043ea4; cmp r0,#0; beq 0x08044618` — spins while the check
+  returns 0.
+- `0x08043ea4` calls `0x08040e2c(type=1, 0, &out)`: look up **USB/charger resource `table[1]`**
+  (7-entry table at BSS `0x0806fd64`, indexer `0x08040ae4`), read a PMI8950 reg via the arbiter
+  helper `0x0803ba68`, and require bits`[5:3]==1`. It prints `usb:No PMI` (string `0x08043ecc`,
+  reached by `adr r0,#0x14` at `0x08043eb4`) and returns 0 whenever the lookup is NULL.
+- gdb shows the lookup **returns NULL every iteration** (`resource=0x0`): `table[1]` was never
+  populated. Its only writer is `0x08040a96` inside the SMBCHG resource-registration
+  `0x08040a1c` (references `pm_smbchg_driver.c`), and a breakpoint there is **never hit** before
+  the loop — SMBCHG driver init never ran.
+- Upstream of that is SBL1's early log **"charger module absent, it's by design if using external
+  charger"** (string `0x080241b0`): `pm_driver_init` decided the PMI8950 charger module is absent,
+  so it skipped SMBCHG init, so `table[1]` is NULL, so USB PMI-detect loops forever.
+
+> [!caution]
+> Clearing the loop "properly" means modelling the **PMI8950 SMBCHG** (switch-mode battery
+> charger) peripheral block so SBL1 detects the charger present, runs the SMBCHG driver init
+> (registers `table[1]`), and reads USB VBUS state = connected (bits`[5:3]==1`). That is a deep
+> multi-register model whose payoff toward the SBL1→TZ handoff is unproven — the charger/USB
+> enumeration may be a detour off the boot-to-TZ path. The "charger absent" decision's exact
+> register gate was not located statically (the `0x080241b0` fmt pointer is formed by an
+> arithmetic the scanners could not resolve, and it is not passed to loggers `0x08023b50`/
+> `0x08023d44` in `r0`/`r1`). Open question before investing: is USB/charger on the path to the TZ
+> handoff, or skippable like DDR?
+
 ### DDR stubbed: SBL1 clears DDR and reaches USB init (2026-12-29)
 
 ~research #sbl1 #ddr #qemu

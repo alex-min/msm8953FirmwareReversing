@@ -108,19 +108,42 @@ static void reg_store_put(uint32_t key, uint8_t val)
  */
 #define PM_TYPE_VALUE   0x51
 
-/* 4-byte ID-block word read at reg 0x02: bytes REV3, REV4, TYPE, SUBTYPE. */
-static uint32_t pm_revid(uint8_t subtype)
+/*
+ * Chip SUBTYPE per SID. A PMIC spans two USIDs reporting the same revid:
+ * PM8953 (main) on SID 0/1, PMI8950 (the "PMI", charger/USB) on SID 2/3.
+ * SID >= 4 is absent.
+ */
+static uint8_t pm_subtype(uint32_t sid)
 {
-    return (PM_TYPE_VALUE << 16) | ((uint32_t)subtype << 24);
+    if (sid <= 1) return 0x16;   /* PM8953  */
+    if (sid <= 3) return 0x11;   /* PMI8950 */
+    return 0;
 }
 
 /* Value for a (sid, addr=periph<<8|reg) read; 0 for unmapped / absent SIDs. */
 static uint32_t pm_reg(uint32_t sid, uint32_t addr)
 {
+    uint32_t periph = (addr >> 8) & 0xff;
+    uint32_t reg = addr & 0xff;
+
+    /*
+     * Revid peripheral (periph 0x01), bytes {DIG_MINOR, DIG_MAJOR, ANA_MINOR,
+     * ANA_MAJOR, TYPE=0x51, SUBTYPE} at regs 0x00..0x05 (kernel qcom-spmi-pmic
+     * PMIC_TYPE=0x104, PMIC_SUBTYPE=0x105). SBL1 reads it as a 4-byte word at
+     * reg 0x02 (enum 0x080419c0) and as single TYPE/SUBTYPE bytes (0x04/0x05,
+     * the USB PMI-detect path that otherwise logs "usb:No PMI"). A word read at
+     * reg R returns bytes [R..R+3].
+     */
+    if (periph == 0x01 && reg <= 0x05) {
+        uint8_t st = pm_subtype(sid);
+        if (st) {
+            uint8_t blk[9] = { 0, 0, 0, 0, PM_TYPE_VALUE, st, 0, 0, 0 };
+            return blk[reg] | (blk[reg + 1] << 8) |
+                   (blk[reg + 2] << 16) | (blk[reg + 3] << 24);
+        }
+    }
     switch ((sid << 16) | addr) {
-    case (0u << 16) | 0x0102: return pm_revid(0x16);  /* PM8953 ID block  */
-    case (2u << 16) | 0x0102: return pm_revid(0x11);  /* PMI8940 ID block */
-    case (2u << 16) | 0x0160: return 0x40;            /* PMI8940 variant  */
+    case (2u << 16) | 0x0160: return 0x40;            /* PMI8950 variant  */
     case (0u << 16) | 0x7004: return 0x16;            /* pm_driver_init   */
     case (2u << 16) | 0x7004: return 0x16;
     default: break;
