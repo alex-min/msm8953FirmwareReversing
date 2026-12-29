@@ -15,6 +15,44 @@
  * This header is #included by qemu/msm8953.c.
  */
 
+#include "target/arm/cpu.h"
+
+/* Diagnostic: when PBL_UART_FAULT is set, dump CPU regs + scan the stack for
+ * arena return addresses the first time SBL1 logs "Error code". The scan hits
+ * include boot_error_handler's caller -- the pm_device_init site that failed. */
+static void uart_dump_fault(void)
+{
+    CPUState *cs = current_cpu;
+    ARMCPU *cpu;
+    CPUARMState *env;
+    uint32_t sp;
+    int i;
+    if (!cs) {
+        return;
+    }
+    cpu = ARM_CPU(cs);
+    env = &cpu->env;
+    fprintf(stderr, "\n[FAULT] r0=%08x r1=%08x r2=%08x r3=%08x\n",
+            env->regs[0], env->regs[1], env->regs[2], env->regs[3]);
+    fprintf(stderr, "[FAULT] r4=%08x r5=%08x r6=%08x sp=%08x lr=%08x pc=%08x\n",
+            env->regs[4], env->regs[5], env->regs[6], env->regs[13],
+            env->regs[14], env->regs[15]);
+    sp = env->regs[13];
+    fprintf(stderr, "[FAULT] stack arena-return scan from sp=%08x:\n", sp);
+    for (i = 0; i < 256; i++) {
+        uint8_t b[4];
+        uint32_t a = sp + i * 4;
+        uint32_t w;
+        if (cpu_memory_rw_debug(cs, a, b, 4, 0) != 0) {
+            break;
+        }
+        w = b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24);
+        if (w >= 0x08008000u && w <= 0x08070000u) {
+            fprintf(stderr, "   [sp+%03x] %08x\n", i * 4, w);
+        }
+    }
+}
+
 #define UART1_BASE   0x078af000u
 #define UART_WINDOW  0x200
 #define UART_R_CAP    0x44   /* driver-programmed capacity (plain RAM) */
@@ -51,6 +89,20 @@ static void uart_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         u->bytes_out++;
         if (getenv("PBL_UART_TRACE")) {
             fputc((int)(val & 0xff), stderr);
+        }
+        if (getenv("PBL_UART_FAULT")) {
+            static const char needle[] = "Error code";
+            static int np;            /* match position */
+            static int fired;
+            int k;
+            for (k = 0; k < 1 && !fired; k++) {
+                char c = (char)(val & 0xff);
+                np = (c == needle[np]) ? np + 1 : (c == needle[0] ? 1 : 0);
+                if (needle[np] == '\0') {
+                    fired = 1;
+                    uart_dump_fault();
+                }
+            }
         }
         return;  /* byte consumed, FIFO drains instantly */
     }

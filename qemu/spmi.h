@@ -47,22 +47,47 @@ typedef struct {
 
 static Arb arb_state;
 
-/* PM8953 register responder: value for a (periph, reg) read. `periph` is the
- * index SBL1 encodes in the map (CHNL>>17); `reg` is the CMD register byte.
- * Returns the little-endian word RDATA0 should hold (up to 4 bytes). */
-static uint32_t pm8953_value(uint32_t periph, uint8_t reg)
+/*
+ * PMIC register responder, keyed by (SID, addr) where addr = periph<<8 | reg.
+ * Topology and values from SBL1's own compare instructions (ported from the
+ * upstream harness pm8953.py); PMIC_TYPE 0x51 and the revid layout (REV3=0x102,
+ * REV4=0x103, TYPE=0x104, SUBTYPE=0x105) agree with the kernel
+ * drivers/mfd/qcom-spmi-pmic.c:
+ *   SID 0  PM8953  : TYPE 0x51, SUBTYPE 0x16 (device switch 0x08041500)
+ *   SID 2  PMI8940 : TYPE 0x51, SUBTYPE 0x11 (0x08041548), reg 0x160 == 0x40
+ *   (any)  0x0804  == 0x01 (periph 8 reg 4, cmp at 0x0803e3c2)
+ *   SID 0/2 0x7004 == 0x16 (pm_driver_init 0x0803dd74, cmp at 0x0803ddd8)
+ * SID >= 4 is absent: reads return 0 so PERPH_TYPE != 0x51 and the enumeration
+ * loop (0x080419c0) skips them -- serving a valid revid for every SID created
+ * phantom PMICs and tripped the code-8 abort.
+ *
+ * SID and peripheral are decoded natively from the APID->PPID map SBL1 programs
+ * at ARB_MAP_BASE: ppid = (map >> 8) & 0xfff, sid = ppid >> 8, periph = ppid.
+ * This replaces the Unicorn harness's read-helper return patch, which a QEMU
+ * machine cannot do.
+ */
+#define PM_TYPE_VALUE   0x51
+
+/* 4-byte ID-block word read at reg 0x02: bytes REV3, REV4, TYPE, SUBTYPE. */
+static uint32_t pm_revid(uint8_t subtype)
 {
-    /* The (periph, reg) -> value table is the remaining research: SBL1's
-     * pm_device_init enumerates the PMIC peripherals and gates on specific
-     * register values (e.g. PERPH_TYPE at reg 0x04). Returning a uniform
-     * PERPH_TYPE=0x51 for every peripheral makes the enumeration "see" devices
-     * but does NOT clear the code-8 abort (verified) -- the abort is gated on a
-     * specific PMIC read feeding the flag at 0x08070b70+0xc (check 0x080071e4),
-     * whose bits 0/1 must be set. Until that read is identified, answer 0 so the
-     * arbiter is honest; the transaction model above is correct and ready to
-     * serve real values once the table is known. See FINDINGS. */
-    (void)periph;
-    (void)reg;
+    return (PM_TYPE_VALUE << 16) | ((uint32_t)subtype << 24);
+}
+
+/* Value for a (sid, addr=periph<<8|reg) read; 0 for unmapped / absent SIDs. */
+static uint32_t pm_reg(uint32_t sid, uint32_t addr)
+{
+    switch ((sid << 16) | addr) {
+    case (0u << 16) | 0x0102: return pm_revid(0x16);  /* PM8953 ID block  */
+    case (2u << 16) | 0x0102: return pm_revid(0x11);  /* PMI8940 ID block */
+    case (2u << 16) | 0x0160: return 0x40;            /* PMI8940 variant  */
+    case (0u << 16) | 0x7004: return 0x16;            /* pm_driver_init   */
+    case (2u << 16) | 0x7004: return 0x16;
+    default: break;
+    }
+    if (addr == 0x0804) {
+        return 0x01;  /* periph 8 reg 4, any SID */
+    }
     return 0;
 }
 
@@ -85,11 +110,21 @@ static uint64_t arb_read(void *opaque, hwaddr off, unsigned size)
         uint32_t apid = off / ARB_CHAN_STRIDE;
         uint32_t reg = off % ARB_CHAN_STRIDE;
         if (reg == ARB_STATUS) {
+            /* STATUS bit0 set = channel ready / transaction DONE. The transaction
+             * helper (0x08017bd8) proceeds to issue only when bit0 is set (else it
+             * returns "not ready", which the caller reports as "SPMI bus busy"),
+             * and the completion poll (0x0804e55c) wants bit0 set, bits 1-3 clear.
+             * An instant-completion arbiter holds it high. */
             v = ARB_STATUS_DONE;
         } else if (reg == ARB_RDATA0 && apid < ARB_MAX_APID) {
-            uint32_t periph = (arb_state.ppid[apid] >> 17) & 0xff;
-            v = pm8953_value(periph, arb_state.last_reg[apid]);
+            uint32_t ppid = (arb_state.ppid[apid] >> 8) & 0xfff;
+            uint32_t sid = (ppid >> 8) & 0xf;
+            uint32_t periph = ppid & 0xff;
+            uint32_t a = (periph << 8) | arb_state.last_reg[apid];
+            v = pm_reg(sid, a);
             arb_state.rdata[apid] = v;
+        } else if (reg == ARB_RDATA1 && apid < ARB_MAX_APID) {
+            v = 0;  /* all modelled register values fit in RDATA0 */
         }
     }
     arb_trace("R", addr, v);
