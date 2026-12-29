@@ -2863,6 +2863,41 @@ DRAM with host memory, so DDR PHY training is physically moot here; the practica
 modelling real DDR. Next step: disassemble `0x0802407c`/`0x08023630` to learn what class of
 resource `0x1b` is, and where the table at `0x0805ea6c` is populated.
 
+### PMI8950 SMBCHG charger modelled: "usb:No PMI" cleared, SBL1 reaches usb:init (2026-12-29)
+
+~research #sbl1 #pmic #pmi8950 #smbchg #usb
+
+The `usb:No PMI` loop and the "charger module absent" decision are both cleared by modelling
+**one** PMI8950 SMBCHG peripheral. Full chain (gdb-traced, `gdb-multiarch`):
+
+- The loop `0x08044618: bl 0x08043ea4; cmp r0,#0; beq` spins while `0x08040e2c(type=1,…)` finds
+  USB/charger resource `table[1]` (BSS `0x0806fd64`) NULL.
+- `table[1]` is written only by the resource registration `0x08040a1c` (`0x08040a96`, which also
+  sets the detected-charger global `0x0806078c`). No direct caller: it is a **`b.w` tail-branch**
+  from the SMBCHG peripheral-type dispatch (`0x0803eafe`), which is why bl/blx/movw scans missed it.
+- The charger probe `0x08041740` sweeps PMI8950 peripherals, reads 7 bytes from reg 0 of each,
+  requires PERPH_TYPE (reg `0x04`) != 0 and PERPH_SUBTYPE (reg `0x05`) != reg `0x06`, then
+  dispatches on PERPH_TYPE via `tbb` at `0x0803ea78`. **PERPH_TYPE `0x02`** with SUBTYPE not in
+  `{0x20,0x60}` is the branch that reaches the registration.
+- The SMBCHG probe's SPMI reads hit apid 128..153 — the reason the [256-channel widening]
+  (previous section) was a prerequisite: before it those reads were "SPMI bus busy".
+
+Model (`qemu/spmi.h`, `pm_reg`): PMI8950 (SID 2/3) peripheral `0x10` reports PERPH_TYPE `0x02`,
+SUBTYPE `0x01`. That is the **only** peripheral needed — empirically, registration fires with
+type `1` (registering `table[1]`), the global is set, and SBL1 prints `NO Battery Detected` /
+`Charger source: Unknown` / `Booting up to HLOS: Charger is Connected and NO battery`, completes
+`pm_driver_init`, runs `clock_init` (logs `Error code 1000052 at sbl1_hw.c:861`, continues) and
+reaches `usb:init` with **no `usb:No PMI` loop**. The other SMBCHG blocks can stay absent.
+
+> [!note]
+> The PMI8950 SMBCHG peripheral TYPE/SUBTYPE map is not in mainline (`qpnp-smbcharger` is
+> downstream-only; `qcom_smbx.c`/`qcom_smbb.c` cover other PMICs), so PERPH_TYPE `0x02` was derived
+> from SBL1's own dispatch table rather than a kernel header. It is validated behaviourally:
+> it registers `table[1]` and produces the correct charger-connected boot messages.
+
+**Next wall:** SBL1 now spins in `usb:init` at `0x08027390` doing SPMI reads (`0x08017c6e`) — a
+USB enumeration / VBUS poll (no USB host modelled). That is the next step toward aboot.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb

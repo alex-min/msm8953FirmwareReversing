@@ -142,6 +142,28 @@ static uint32_t pm_reg(uint32_t sid, uint32_t addr)
                    (blk[reg + 2] << 16) | (blk[reg + 3] << 24);
         }
     }
+    /*
+     * PMI8950 SMBCHG charger peripheral (base 0x1000). The charger probe
+     * (0x08041740) reads 7 bytes from reg 0, requires PERPH_TYPE (reg 0x04) != 0
+     * and PERPH_SUBTYPE (reg 0x05) != reg 0x06, then dispatches on PERPH_TYPE
+     * (tbb at 0x0803ea78). PERPH_TYPE 0x02 with SUBTYPE not in {0x20,0x60} routes
+     * (0x0803eafe) to the USB/charger resource registration 0x08040a1c, which
+     * populates the resource table (0x0806fd64) entry the USB PMI-detect path
+     * reads (table[1]) and clears the "charger module absent" / "usb:No PMI"
+     * walls. Only this one peripheral is needed; the other SMBCHG blocks
+     * (OTG/BAT_IF/USB_CHGPTH/...) can stay absent -- SBL1 then reports
+     * "NO Battery Detected" and boots to HLOS as charger-connected. A word read
+     * at reg R returns bytes [R..R+3] of {0,0,0,0, TYPE, SUBTYPE, 0, 0}.
+     */
+    if (sid == 2 || sid == 3) {
+        uint32_t p = (addr >> 8) & 0xff;
+        uint32_t r = addr & 0xff;
+        if (p == 0x10 && r <= 0x07) {
+            uint8_t blk[11] = { 0, 0, 0, 0, 0x02, 0x01, 0, 0, 0, 0, 0 };
+            return blk[r] | (blk[r + 1] << 8) |
+                   (blk[r + 2] << 16) | (blk[r + 3] << 24);
+        }
+    }
     switch ((sid << 16) | addr) {
     case (2u << 16) | 0x0160: return 0x40;            /* PMI8950 variant  */
     case (0u << 16) | 0x7004: return 0x16;            /* pm_driver_init   */
