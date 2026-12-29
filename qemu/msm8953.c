@@ -74,6 +74,9 @@ typedef struct {
 /* Free-running timer frame for SBL1's busy-wait delays (ported from timer.py). */
 #include "sbl_timer.h"
 
+/* BLSP1_UART1 TX path for SBL1's boot console (ported from uart.py). */
+#include "uart.h"
+
 #define CLK_OFF       0x80000000u  /* CBCR bit31: branch halted */
 #define CMD_UPDATE    0x00000001u  /* CMD_RCGR bit0: config not yet taken */
 #define CMD_ROOT_EN   0x00000002u  /* CMD_RCGR bit1: root enable */
@@ -276,6 +279,7 @@ static void msm8953_init(MachineState *machine)
 
     crypto_create(sysmem);
     sbl_timer_create(sysmem);
+    uart_create(sysmem);
 
     /* The CPU resets to 0x0 (the ROM alias) and runs the real reset vector. */
 }
