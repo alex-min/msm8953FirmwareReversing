@@ -2771,6 +2771,47 @@ bits 0/1 — most tractable with a write-watchpoint on `0x08070b7c` (a gdbstub s
 is the QEMU equivalent of the Unicorn harness's per-PC hooks). Then add that `(periph,reg)→value`
 entry and let the console confirm the boot advances.
 
+### pm_device_init cleared; charger now walls on unallocated PMI8940 periphs (2026-12-29)
+
+~research #spmi #charger #sbl1
+
+The `Error code 8` abort (above) is **solved**. Keying the PMIC read responder by
+`(sid, register)` with the device's real revid topology — **SID 0 = PM8953, SUBTYPE `0x16`;
+SID 2 = PMI8940, SUBTYPE `0x11`; SID ≥ 4 absent** (subtypes read from the upstream
+`el3-emulation-strategy` harness, not guessed) — lets SBL1's peripheral enumeration
+`0x080419c0` find both PMICs and run the full `pm_device_init` body (PON FSM dump, PMI8950 WA2,
+reset, PON reason). The master-branch "flag `0x08070b70+0xc` bits 0/1" lead above is superseded:
+the gate was the enumeration's `PERPH_TYPE==0x51` / `SUBTYPE` match per real SID, nothing more.
+
+`pm_device_init` now returns `0x22000009` at `sbl1_hw.c:724` — a **different, later** error. The
+`9` was traced (QEMU gdbstub, hardware breakpoints on the arbiter helper epilogues) to its exact
+origin:
+
+- `pm_device_init` (`0x0803bbd4`) OR-accumulates sub-init returns; the `9` comes from the SMBCHG
+  charger init `0x0803fc64` (confirmed `r0=9` at `0x0803bbfc`, every other sub-init returns 0).
+- Inside the charger, the `9` is `0x0803bb00`'s write helper setting `r4=9` at `0x0803bb2e`
+  because the arbiter write `0x08018a44` → batched-write ring `0x0802dbd8` → transaction
+  `0x08017bd8` returns **`0x1b`**.
+- `0x1b` is the **periph→apid software-map miss** (`0x08017d54`): the charger addresses a
+  `(sid, periph)` that SBL1 never allocated a channel for.
+
+**Precise gap.** SBL1 programs 83 APID→PPID map entries (writes to `0x0200f800+4·apid`,
+captured via `PBL_SPMI_TRACE`). For PMI8940 (SID 2) it allocates periphs
+`01 05 08 11 13 16 1c 40 70 71 75 76 77 78`. The SMBCHG charger wants CHGR `0x10`,
+USB_CHGPTH `0x12` and MISC `0x14` on SID 2 — **not in the allocated set** → `0x1b` → `9`.
+
+> [!caution]
+> **Root is a status-driven path, not a missing model.** SBL1's allocation comes from a config
+> DB (via `0x08018c30`, pointer `0x0805f2b8`), not from arbiter MMIO — so a RAM-backed core
+> region (`0x0200a000`) was tried and **made no difference** (reverted; kept the model minimal).
+> On real hardware the charger does not probe `0x10/0x12/0x14`; it is driven there because a
+> charger **status** register (battery-present / charger-type) reads 0 in the model, selecting a
+> code path that touches the unallocated periphs. Closing this means modelling that specific
+> charger status read — the open lead, continuing [[SPMI PMIC-arbiter investigation]]. No new
+> model was committed for the status read because the exact register is not yet identified; the
+> committed progress is the `(sid,register)` responder, the register writeback store, and the
+> periph-`0x70` FIFO (verify `0x26` mismatch: `0x2f`→`0x09`).
+
 ### What the PBL actually reads from the fuses (consumption trace, 2026-12-27)
 
 With the real fuses loaded, a read-hook over the whole fuse region `0x000A0000`–`0x000A6FFF`
