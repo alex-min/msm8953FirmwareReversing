@@ -2895,8 +2895,17 @@ reaches `usb:init` with **no `usb:No PMI` loop**. The other SMBCHG blocks can st
 > from SBL1's own dispatch table rather than a kernel header. It is validated behaviourally:
 > it registers `table[1]` and produces the correct charger-connected boot messages.
 
-**Next wall:** SBL1 now spins in `usb:init` at `0x08027390` doing SPMI reads (`0x08017c6e`) — a
-USB enumeration / VBUS poll (no USB host modelled). That is the next step toward aboot.
+**usb:init USB-present poll (cleared).** After the charger is found, `usb:init` spun hammering
+**USB_CHGPTH (PMI8950 periph 0x13) reg 0x0d** 1.3M times via apid 68. That read feeds the *same*
+detect `0x08040e2c` as the old No-PMI path: now that `table[1]` exists it reads the register,
+decodes **bits[5:3]** into a USB state, and its loop `0x08044618` waits for state **1**. Model
+`pm_reg(sid 2/3, periph 0x13, reg 0x0d) = 0x08` (bits[5:3]=001, USB present); the loop exits.
+
+**Next wall (USB controller/PHY).** SBL1 then prints `usb: PMIC CC error` / `usb: PLL lock failed`
+and spins at `0x08043f10` polling a USB-controller register at **`0x0700c40c`** (uxth of the low
+16 bits; `0x07000000` is the MSM8953 USB/QUSB2-PHY block, unmodelled → the PLL-lock bit never
+sets). Bringing up USB enumeration needs the chipidea USB device controller + QUSB2 PHY modelled
+(or the PLL-lock/enumeration status faked). That is the next step toward aboot.
 
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 

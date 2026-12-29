@@ -163,6 +163,15 @@ static uint32_t pm_reg(uint32_t sid, uint32_t addr)
             return blk[r] | (blk[r + 1] << 8) |
                    (blk[r + 2] << 16) | (blk[r + 3] << 24);
         }
+        /*
+         * USB_CHGPTH (periph 0x13) status at reg 0x0d. SBL1's USB-present detect
+         * 0x08040e2c reads it and decodes bits[5:3] into a USB state; its caller
+         * loop 0x08044618 spins until that state == 1. Report bits[5:3] = 001
+         * (USB present) so the loop exits instead of polling forever.
+         */
+        if (p == 0x13 && r == 0x0d) {
+            return 0x08;
+        }
     }
     switch ((sid << 16) | addr) {
     case (2u << 16) | 0x0160: return 0x40;            /* PMI8950 variant  */
