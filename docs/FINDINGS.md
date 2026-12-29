@@ -2838,6 +2838,31 @@ USB_CHGPTH `0x12` and MISC `0x14` on SID 2 — **not in the allocated set** → 
 > (CDT v3, Platform ID 11), and halts in **DDR init: `Error code 1000001 at sbl1_mc.c Line 1346`**
 > (`sbl1_ddr_set_params`) — the next wall.
 
+### DDR-init wall: sbl1_ddr_set_params needs resource 0x1b (2026-12-29)
+
+~research #sbl1 #ddr
+
+With `pm_device_init` cleared, SBL1 halts at `Error code 1000001 at sbl1_mc.c Line 1346`
+(`sbl1_ddr_set_params`). Traced with `gdb-multiarch` (break at the error-park `0x002244dc`,
+stack scan gave filename `0x08046f30` = "sbl1_mc.c", line `0x542` = 1346):
+
+- The error site is `0x08046f0a` (`movw r1,#0x542; blx boot_error_handler; b .`), reached by
+  `cbz r0, 0x8046f0a` at `0x08046eba` — i.e. a lookup returned **NULL**.
+- The lookup is `0x0802e048(0x1b)` → `0x08035288(0x1b)` → classifies via `0x0802407c` and
+  searches a resource table (`0x08023630`, data at `0x0805ea6c` / `0x0805eb4c`). It returns
+  `-1` ("not found"), so `0x0802e048` returns 0 → error 1346.
+- So **DDR init asks the SBL1 DAL/resource framework for resource/handle id `0x1b` (27) and it
+  is not registered.** Confirmed NULL at `0x08046eb8` via gdb.
+
+Context: the boot log shows `boot_config_data_table_init, Delta - (0 Bytes)` then
+`CDT version:3,Platform ID:11,Major ID:1,Minor ID:0,Subtype:0` just before the DDR call — the
+CDT header parses but carries no body. Whether resource `0x1b` comes from the (empty) CDT or
+from a separate DAL registration is the open question. **Strategic note:** QEMU already backs
+DRAM with host memory, so DDR PHY training is physically moot here; the practical goal is to get
+*past* DDR init to the TZ handoff, which may argue for satisfying this resolver rather than
+modelling real DDR. Next step: disassemble `0x0802407c`/`0x08023630` to learn what class of
+resource `0x1b` is, and where the table at `0x0805ea6c` is populated.
+
 ### What the PBL actually reads from the fuses (consumption trace, 2026-12-27)
 
 With the real fuses loaded, a read-hook over the whole fuse region `0x000A0000`–`0x000A6FFF`
