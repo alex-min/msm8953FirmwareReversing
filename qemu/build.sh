@@ -18,6 +18,7 @@ cp "$HERE/sdc.h" "$QEMU_SRC/hw/arm/sdc.h"
 cp "$HERE/crypto.h" "$QEMU_SRC/hw/arm/crypto.h"
 cp "$HERE/sbl_timer.h" "$QEMU_SRC/hw/arm/sbl_timer.h"
 cp "$HERE/uart.h" "$QEMU_SRC/hw/arm/uart.h"
+cp "$HERE/spmi.h" "$QEMU_SRC/hw/arm/spmi.h"
 
 # Register the machine (idempotent).
 MESON="$QEMU_SRC/hw/arm/meson.build"

@@ -2689,15 +2689,51 @@ then SBL1 running):
 | crypto init / hash (`major==5`, 11 SHA ops) | `0x00100f40` / `0x0010b3d0` | ✓ (auth passes) |
 | **SBL1 entry** | **`0x08008010`** | **✓** |
 
-It does **not** drop to Sahara (`0x00105fb8` / DWC3 loop `0x001137bc` never run). After the handoff
-SBL1 runs ~8M instructions and parks at `0x0802738e` — the microsecond busy-wait delay loop that
-reads the free-running timer at `0x0b021000`.
+It does **not** drop to Sahara (`0x00105fb8` / DWC3 loop `0x001137bc` never run).
 
-**Next (now SBL1 bring-up, no longer PBL):** port the remaining harness peripheral models that SBL1
-needs — the free-running **timer** (`timer.py`, `0x0b021000`, so the delay loop at `0x0802738e`
-elapses), then **UART** (`uart.py`), **SPMI** (`spmi.py`) and **PM8953** (`pm8953.py`) for
-`pm_device_init`. Same port-a-model/clear-a-wall loop, now proven five times in QEMU (clocks, FCSE,
-SDC, crypto, GPT). The Unicorn harness stays on `master` as the reference.
+#### SBL1 bring-up under QEMU: parity with the Unicorn harness at `0x002244dc` (`2026-12-29`)
+
+With the PBL handing off to SBL1, the SBL1-side peripheral models were ported next, each clearing
+the wall the harness predicted:
+
+- **Timer** (`qemu/sbl_timer.h`, from `timer.py`): a free-running counter at `0x0b021000` served
+  from the virtual clock at the real 19.2 MHz GPT rate (monotonic floor). SBL1's delay helper
+  `0x08027370` spins at `0x0802738e` on this counter; without it every delay was infinite. Cleared
+  → SBL1 advances to its console writer.
+- **UART** (`qemu/uart.h`, from `uart.py`): BLSP1_UART1 `0x078af000`. `+0xDC` reports a nonzero FIFO
+  geometry, `+0x4C` empty, `+0xB4` ready, so the chunked console writer drains (~1110 bytes) instead
+  of spinning on a zero-length chunk. Cleared → SBL1 reaches the RAM park `0x002244dc`.
+- **SPMI** (`qemu/spmi.h`, from `spmi.py`): the PMIC-arbiter channel blocks at `0x02400000` /
+  `0x02c00000`, STATUS `+0x8` = DONE, so `pm_device_init`'s pre-issue check (`0x08017c6c`) and
+  completion poll (`0x0804e55c`) pass instead of reporting "SPMI bus busy" (code 8). Cleared → SBL1
+  runs further into the PMIC transactions (helpers `0x0803ba68`/`0x0803baa8` now execute).
+
+**`0x002244dc` is the shared endpoint of both emulators.** Running the Unicorn harness to completion
+(`--dump msm8953.bootrom.bin --qfprom … --emmc-part dumps/sbl1.mbn:0x8000 --max-map 0 --break
+0x002244dc`), it parks at the **identical** PC via the identical sequence
+(`… 0x804180c → 0x2244e4 → 0x2244c6 … → 0x2244dc`), **with** its SPMI *and* PM8953 models active.
+So the QEMU boot chain has reached **full parity with the Unicorn harness**.
+
+`0x2244dc` is `boot_error_handler`'s terminal deadloop (it clears PLL `0x01814000`'s mode bits, zeros
+a second register, then `b .`): **SBL1 aborts in `pm_device_init`** because the PMIC is not fully
+modelled — the code-8 abort chain from the SPMI investigation above. Crucially, the harness's
+PM8953 model (two `REGS` entries, explicitly an incremental "frontier") answers a couple of PMIC
+reads but **does not** move SBL1 past `0x2244dc` either. So porting PM8953 to QEMU would reproduce
+the harness exactly but **not advance SBL1**: the real blocker — full PMIC resource enumeration in
+`pm_device_init` — is unsolved on *both* branches.
+
+> [!caution]
+> The QEMU `0x2244dc` park is reached with SPMI modelled but **without** a PM8953 port; the harness
+> reaches the same park **with** PM8953. The last-40-PCs match, so this is genuine parity, not a
+> coincidence — PM8953's partial answers do not change the abort. Inference: fully clearing this
+> needs the arbiter's channel/APID→periph map and the PMIC register responder that `pm_device_init`
+> enumerates, which neither branch has yet.
+
+**Decision point (Track B):** the real research target is the **EL3/TZ firmware**. A true
+SBL1→TZ handoff needs SBL1 to complete `pm_device_init`, i.e. the unsolved PMIC cascade. The
+alternative is to drive TZ research on the standalone EL3 path (`harness/qemu_tz.sh`, which already
+boots `tz.mbn` at EL3) fed by the derived handoff contract, rather than through a full boot. See
+the EL3 strategy note.
 
 ### What the PBL actually reads from the fuses (consumption trace, 2026-12-27)
 
