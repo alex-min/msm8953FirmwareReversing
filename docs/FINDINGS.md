@@ -2735,6 +2735,42 @@ alternative is to drive TZ research on the standalone EL3 path (`harness/qemu_tz
 boots `tz.mbn` at EL3) fed by the derived handoff contract, rather than through a full boot. See
 the EL3 strategy note.
 
+#### Native SPMI arbiter transaction model + the exact code-8 gate (`2026-12-29`)
+
+To attack `pm_device_init` (chosen direction: fix it, then the TZ handoff), `qemu/spmi.h` was
+upgraded from a STATUS-only stub to a **full arbiter transaction model**, derived empirically
+(`PBL_SPMI_TRACE=1`) and matched against the kernel `spmi-pmic-arb` v5 layout. Observed facts:
+
+- Core arbiter at `0x0200a000`; the APID→PPID map is at `0x0200f800 + 4·apid` and **SBL1 programs
+  it itself** (it is not read from hardware here).
+- Read (observer) channels at `0x02c00000 + 0x8000·apid`, write channels at `0x02400000 + …`; per
+  channel CMD `+0x00`, STATUS `+0x08`, WDATA0 `+0x10`, RDATA0 `+0x18`.
+- `CMD = (opc<<27) | ((reg&0xff)<<4) | (bc&7)` (`fmt_cmd_v2`), `bc = bytes−1`.
+- `pm_device_init` **enumerates peripherals**: for apid 0…6 it sets `CHNL[apid] = periph<<17 | 0x100`
+  then issues an `EXT_READL` of reg `0x02`, 4 bytes (the ID block; `PERPH_TYPE` is reg `0x04` =
+  byte 2 of that read). RDATA = 0 ⇒ "no peripheral" ⇒ the enumeration aborts.
+
+The model now captures the map writes, decodes each CMD's register byte, serves STATUS = DONE, and
+dispatches RDATA0 through `pm8953_value(periph, reg)` — so PMIC reads can be answered natively in
+QEMU (no ROM-helper patching, which a QEMU machine cannot do). **Infrastructure is complete; the
+`(periph,reg)→value` table is the open research.**
+
+> [!caution]
+> **Verified negative:** answering every reg-2 read with a uniform `PERPH_TYPE=0x51` makes SBL1
+> "see" seven peripherals but does **not** clear the abort — it still logs
+> `Error code 8 at boot_error_handler.c Line 555` (captured on the real UART console via
+> `PBL_UART_TRACE=1`). So the abort is gated on a **specific** PMIC read, not mere peripheral
+> presence. This matches the master-branch chain: flag object `0x08070b70`, flag `[+0xc]`, check
+> `0x080071e4` (returns 0 when `flag & 3 == 0`); bits 0/1 of that flag are never set by the three
+> known writers. `pm8953_value` therefore returns 0 (honest) pending identification of the read
+> that must set those bits.
+
+**The UART console is now a clean oracle** for this work (it prints `pm_device_init, Start` then the
+error). **Concrete next lead:** find the PMIC register read whose value feeds flag `0x08070b70+0xc`
+bits 0/1 — most tractable with a write-watchpoint on `0x08070b7c` (a gdbstub session, `qemu … -s -S`,
+is the QEMU equivalent of the Unicorn harness's per-PC hooks). Then add that `(periph,reg)→value`
+entry and let the console confirm the boot advances.
+
 ### What the PBL actually reads from the fuses (consumption trace, 2026-12-27)
 
 With the real fuses loaded, a read-hook over the whole fuse region `0x000A0000`–`0x000A6FFF`
