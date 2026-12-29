@@ -13,6 +13,7 @@ BUILD="$QEMU_SRC/build-msm8953"
 [ -d "$QEMU_SRC/hw/arm" ] || { echo "QEMU source not at $QEMU_SRC (set QEMU_SRC)"; exit 2; }
 
 cp "$HERE/msm8953.c" "$QEMU_SRC/hw/arm/msm8953.c"
+cp "$HERE/gcc_regs.h" "$QEMU_SRC/hw/arm/gcc_regs.h"
 
 # Register the machine (idempotent).
 MESON="$QEMU_SRC/hw/arm/meson.build"

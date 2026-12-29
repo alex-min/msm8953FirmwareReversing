@@ -44,22 +44,37 @@
 #define MMIO_BASE  0x00000000   /* catch-all peripheral IO, below RAM/ROM */
 #define MMIO_SIZE  0x10000000
 
+/* FCSEIDR write to NOP out (harness/pbl/address_map.py). */
+#define FCSE_WRITE_OFF  0x0001047c
+#define FCSE_WRITE_WORD 0xee0d0f10  /* mcr p15,0,r0,c13,c0,0 */
+#define ARM_NOP         0xe1a00000  /* mov r0, r0 */
+
 /*
  * Peripheral registers the PBL polls, ported from the Unicorn harness
- * (harness/pbl/devices.py STUB_OR/STUB_AND, harness/pbl/plls.py lock bits).
- * Everything else reads back what was last written (a sparse RAM-like store),
- * mirroring the harness's RAM-backed MMIO; 0 when never written.
+ * (harness/pbl/devices.py STUB_OR/STUB_AND, harness/pbl/clocks.py,
+ * harness/pbl/plls.py). Everything else reads back what was last written (a
+ * sparse RAM-like store), mirroring the harness's RAM-backed MMIO; 0 when
+ * never written. The GCC clock controller is a real model, not stubs: see
+ * gcc_regs.h (generated from the kernel driver) and the settle rules below.
  */
 typedef struct {
     GHashTable *store;  /* addr -> last value written */
 } Msm8953Mmio;
+
+/* GCC branch/RCG/PLL register tables, generated from the kernel driver. */
+#include "gcc_regs.h"
+
+#define CLK_OFF       0x80000000u  /* CBCR bit31: branch halted */
+#define CMD_UPDATE    0x00000001u  /* CMD_RCGR bit0: config not yet taken */
+#define CMD_ROOT_EN   0x00000002u  /* CMD_RCGR bit1: root enable */
+#define CMD_ROOT_OFF  0x80000000u  /* CMD_RCGR bit31: root halted */
+#define PLL_LOCK_BITS 0xc0000000u  /* alpha-PLL ACTIVE|LOCK (bits 30|31) */
 
 /* OR-mask forced set on read: a status bit the PBL waits to see SET. */
 static const struct { hwaddr addr; uint32_t mask; } stub_or[] = {
     { 0x0b12102c, 0x00000004 },  /* timer 0x0b121000: poll +0x2c bit2 set */
     { 0x000e1140, 0x02000000 },  /* crypto/PRNG status: bit25 ready */
     { 0x000e1004, 0x00000001 },  /* 0xe1000 mailbox: bit0 RX-ready */
-    { 0x01821000, 0xc0000000 },  /* GPLL0 status: ACTIVE|LOCK (plls.py) */
 };
 
 /* AND-mask forced clear on read: a self-clearing "start/busy" bit. */
@@ -69,11 +84,18 @@ static const struct { hwaddr addr; uint32_t mask; } stub_and[] = {
     { 0x01831018, 0x00000080 },  /* GCC clock-config apply bit7 */
 };
 
+static uint32_t mmio_raw(Msm8953Mmio *s, uint32_t addr)
+{
+    return GPOINTER_TO_UINT(g_hash_table_lookup(s->store,
+                            GUINT_TO_POINTER(addr)));
+}
+
 static uint64_t msm8953_mmio_read(void *opaque, hwaddr off, unsigned size)
 {
     Msm8953Mmio *s = opaque;
-    uint32_t v = GPOINTER_TO_UINT(g_hash_table_lookup(s->store,
-                                  GUINT_TO_POINTER((uint32_t)off)));
+    uint32_t a = (uint32_t)off;
+    uint32_t v = mmio_raw(s, a);
+
     for (size_t i = 0; i < ARRAY_SIZE(stub_or); i++) {
         if (stub_or[i].addr == off) {
             v |= stub_or[i].mask;
@@ -82,6 +104,32 @@ static uint64_t msm8953_mmio_read(void *opaque, hwaddr off, unsigned size)
     for (size_t i = 0; i < ARRAY_SIZE(stub_and); i++) {
         if (stub_and[i].addr == off) {
             v &= ~stub_and[i].mask;
+        }
+    }
+
+    /* GCC clock model: derive status bits from what the guest has written,
+     * exactly as clocks.py/plls.py settle() do. The PBL sets CMD_RCGR UPDATE
+     * (or a branch enable, or a PLL enable) and polls the status bit to settle;
+     * on real silicon that happens within a few cycles, so it is already
+     * settled by the time the PBL reads it back. */
+    for (size_t i = 0; i < ARRAY_SIZE(gcc_rcg); i++) {
+        if (gcc_rcg[i] == a) {
+            v &= ~CMD_UPDATE;  /* config has been taken */
+            v = (v & ~CMD_ROOT_OFF) | ((v & CMD_ROOT_EN) ? 0 : CMD_ROOT_OFF);
+            return v;
+        }
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(gcc_branch); i++) {
+        if (gcc_branch[i].halt == a) {
+            uint32_t src = mmio_raw(s, gcc_branch[i].en);
+            bool on = (src & gcc_branch[i].mask) != 0;
+            v = (v & ~CLK_OFF) | (on ? 0 : CLK_OFF);
+            return v;
+        }
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(gcc_pll); i++) {
+        if (gcc_pll[i] == a) {
+            return v | PLL_LOCK_BITS;  /* locked once brought up */
         }
     }
     return v;
@@ -138,14 +186,49 @@ static void msm8953_init(MachineState *machine)
                              rom, 0, ROM_SIZE);
     memory_region_add_subregion(sysmem, ROM_ALIAS, rom_alias);
 
-    if (machine->firmware) {
-        if (load_image_mr(machine->firmware, rom) < 0) {
-            error_report("could not load BootROM '%s'", machine->firmware);
-            exit(1);
-        }
-    } else {
+    if (!machine->firmware) {
         error_report("no BootROM: pass -bios dumps/msm8953.bootrom.bin");
         exit(1);
+    }
+    /* Load the BootROM ourselves (rather than load_image_mr, which copies the
+     * blob in at reset -- after this init -- so an init-time patch would be
+     * overwritten). Reading the file here lets us patch it before the region
+     * is filled; a ROM region keeps its contents across reset. */
+    {
+        gchar *data = NULL;
+        gsize len = 0;
+        GError *err = NULL;
+        if (!g_file_get_contents(machine->firmware, &data, &len, &err)) {
+            error_report("could not load BootROM '%s': %s", machine->firmware,
+                         err ? err->message : "?");
+            exit(1);
+        }
+        if (len > ROM_SIZE) {
+            error_report("BootROM is 0x%zx bytes, larger than the 0x%x window",
+                         (size_t)len, ROM_SIZE);
+            exit(1);
+        }
+
+        /* FCSE workaround (harness/pbl/image.py): the MMU-enable function at
+         * 0x110478 opens with `mcr p15,0,r0,c13,c0,0` (FCSEIDR) at file offset
+         * 0x1047c, carrying a stale r0=0x00204801. QEMU implements FCSE as
+         * `addr += FCSEIDR` for every VA < 0x02000000 without masking to the
+         * PID field (bits 31:25), so from then on every ROM fetch reads garbage
+         * and execution sleds through zero memory. On real ARMv7/v8 only bits
+         * 31:25 count and they are zero, so the write is an identity -- NOP it. */
+        if (len >= FCSE_WRITE_OFF + 4) {
+            uint32_t w = ldl_le_p(data + FCSE_WRITE_OFF);
+            if (w == FCSE_WRITE_WORD) {
+                stl_le_p(data + FCSE_WRITE_OFF, ARM_NOP);
+            } else {
+                warn_report("FCSE: word at 0x%08x is 0x%08x, not the FCSEIDR "
+                            "write 0x%08x -- left alone",
+                            ROM_BASE + FCSE_WRITE_OFF, w, FCSE_WRITE_WORD);
+            }
+        }
+
+        memcpy(memory_region_get_ram_ptr(rom), data, len);
+        g_free(data);
     }
 
     msm8953_ram("msm8953.qfprom", QFPROM_BASE, QFPROM_SIZE);
