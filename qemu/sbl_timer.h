@@ -48,6 +48,13 @@ static uint64_t sbl_timer_read(void *opaque, hwaddr off, unsigned size)
 {
     Timer *t = opaque;
     uint64_t v = sbl_timer_now(t);
+    if (getenv("PBL_TIMER_TRACE")) {
+        static unsigned long n;
+        if ((n++ & 0xfffff) == 0) {
+            fprintf(stderr, "[TIMER] read #%lu off=0x%x -> count=0x%llx\n",
+                    n, (unsigned)off, (unsigned long long)v);
+        }
+    }
     if (off == 0x04) {
         return (uint32_t)(v >> 32);  /* counter high word */
     }

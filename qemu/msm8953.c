@@ -47,6 +47,8 @@
 #define DDR_SIZE   0x10000000   /* 256 MiB is ample for the SBL1/TZ bring-up window */
 
 #define MONITOR_BASE 0x8e000000 /* secure-monitor vectors for PBL_ABL_BOOT (below abl) */
+#define SMEM_BASE     0x86300000 /* abl smem_get_base() fallback; inside DDR */
+#define SMEM_PTABLE_OFF 0x2000   /* offset in SMEM of the synthesised RAM ptable */
 
 #define MMIO_BASE  0x00000000   /* catch-all peripheral IO, below RAM/ROM */
 #define MMIO_SIZE  0x10000000
@@ -350,6 +352,35 @@ static void abl_reset(void *opaque)
         cpu_physical_memory_write(MONITOR_BASE + 0x08, mon_stub,
                                   sizeof(mon_stub));
         cpu->env.cp15.mvbar = MONITOR_BASE;
+    }
+
+    /*
+     * SMEM: on real HW SBL1/RPM populate the shared-memory region whose RAM
+     * partition table lk reads in smem_ram_ptable_init_v1(); with no SBL1 that
+     * init asserts and halts. abl's smem_get_base() reads a pointer at IMEM
+     * 0x0193d000 (absent here, reads 0) and falls back to SMEM_BASE 0x86300000,
+     * which is inside DDR. Synthesise just enough SMEM there: the heap-entry
+     * table is at base + (id + 0xd) * 0x10 with 16-byte entries
+     * {allocated, offset, size, aux}; item id 0x192 (SMEM_USABLE_RAM_PARTITION
+     * _TABLE) must point at a ram-ptable whose first two words are the magics
+     * 0x9DA5E0A8 / 0xAF9EC4E2 (smem_ram_ptable_init returns success on the magic
+     * match alone). Partition entries drive lk's memory map; populate them as
+     * that wall is reached.
+     */
+    {
+        uint32_t smem_heap_ent[4] = { 1, SMEM_PTABLE_OFF, 0x918, 0 };
+        uint32_t ptable[6] = {
+            0x9DA5E0A8, /* magic1 */
+            0xAF9EC4E2, /* magic2 */
+            1,          /* version */
+            0,          /* reserved */
+            0,          /* nparts (entries added as the memory-map wall is hit) */
+            0,
+        };
+        cpu_physical_memory_write(SMEM_BASE + 0xd0 + 0x192 * 0x10,
+                                  smem_heap_ent, sizeof(smem_heap_ent));
+        cpu_physical_memory_write(SMEM_BASE + SMEM_PTABLE_OFF,
+                                  ptable, sizeof(ptable));
     }
 
     cpu_set_pc(CPU(cpu), entry);
