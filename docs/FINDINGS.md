@@ -3092,12 +3092,18 @@ the enumerator down to the leaf. Each step confirmed against instructions and li
 > handle (`0x8049cd8`), sets the card type `[dev+8]=config.type`, runs `0x8049a74`, stores the handle
 > at `[dev+0x10]`, then at `0x0804954e` **frees `r5` and returns 0**. It returns the handle (nonzero)
 > **only** via `0x08049522`, i.e. when the card type `[dev+8]` is *already* ∈{1,2,5,6} on entry — a
-> second+ call. So the first call initialises and returns 0; a later call returns the handle. The
-> enumeration appears to need a pre-init call (likely in `boot_flash_init`) before devcreate's call,
-> or a retry, which does not happen here. **This static read is unconfirmed** — gdb is too slow to
-> reach this late function reliably even at 2 breakpoints, so the next step is QEMU-side
-> instrumentation (log `0x080494f0` entry/return and `[dev+8]` from the machine, not gdb) rather than
-> more breakpoint tracing.
+> second+ call. So the first call initialises and returns 0; a later call returns the handle.
+>
+> **Confirmed dynamically** (deterministic timer + a breakpoint armed only after devcreate, so it
+> catches the image-load call and not the many early ones): entry0's devcreate enters `0x080494f0`
+> with `config.type=6` and **returns `r5=0`**, and the call **zeroes the config** (`type` 6→0, the
+> `str 0,[r6]`/`str 0,[r6+4]` at `0x08049580`). So it took the init-and-return-0 path — the card
+> type `[dev+8]` was not pre-set — and no handle reaches devcreate, so the probe reports -1. The
+> card is initialised as a side effect, but the single call never yields a handle. **Open: why the
+> two-phase init is unsatisfied** — whether `boot_flash_init` is meant to pre-init controller id 0
+> before Image Load (so devcreate's call is the second, handle-returning one), whether the open is
+> meant to retry, or whether `config.type` should not be 6 (routing devcreate to its normal,
+> first-call-returns-handle path instead of `0x080494f0`).
 
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
