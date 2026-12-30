@@ -2998,15 +2998,33 @@ eMMC driver — `boot_elf_loader.c` (`0x080223a8`) → `boot_flash_dev_sdcc.c` o
 `boot_sdcc_hotplug.c` (`0x08035288`, which calls the SDCC init `0x08023630` → `0x08037f54`). So the
 image load is on the **eMMC path**, about to read the mounted `dumps/emmc.img` — not Sahara.
 
-> [!caution] New wall = the SDCC controller bring-up `0x08037f54` bails before any SD command
-> `open(id=0x1b)` resolves the partition (id→slot table `0x0804ef64[0x1b]=12`, valid) and calls the
-> hotplug init `0x08023630(1,0)` → `0x08037f54`, but returns a null handle with **no SDC I/O**
-> (`boot_elf_loader.c:1041`, code `0x1000001`). SBL1's SDCC init polls controller clock/power/status
-> the existing `qemu/sdc.h` card model (built for the PBL's simpler command path) does not satisfy,
-> so it gives up before CMD0. **Next step:** trace `0x08037f54`'s MMIO against the SDCC1 block
-> (`0x07824000`) and the SDCC clock branches, and extend the SDC model to carry SBL1's bring-up to
-> the first `READ_*`. Once it reads the GPT and loads `tz`, the next wall is the SBL1→TZ handoff
-> (A7 cannot run the 64-bit QSEE), bypassed to jump to the 32-bit abl at `0x8f600000` → lk2nd.
+> [!caution] New wall = SBL1's flash-device *framework* has no eMMC device registered
+> `open(id=0x1b)` resolves the partition (id→slot table `0x0804ef64[0x1b]=12`, valid), inits the
+> SDCC (`0x08023630`→`0x08037f54`→`0x08037eb4`), then **probes** for the device
+> (`0x08037c7e`→`0x080379ec`→`0x08037754`→`0x080378b0`): it walks the bus/device list
+> (`0x080379a4`/`0x08037928` over the 5-entry hotplug table at `0x0806e408`, count `0x0805f718`=5)
+> and finds no registered **type-2** (SDCC) device with subtype `[+0x2a]`∈{3,4,5} → null handle →
+> `boot_elf_loader.c:1041`, code `0x1000001`.
+
+> [!note] The SDCC model works — the failure is *above* it (corrected 2026-12-30)
+> An earlier caution here ("bails before any SD command, no SDC I/O") was a trace-target mistake:
+> `PBL_SDC_TRACE` was set on gdb, not QEMU. With the trace on QEMU, the SDC CMD log (now carrying
+> guest `pc`/`lr`) shows the **full** eMMC init works: the PBL runs CMD0/1/2/3/13/9/7/16/6 and reads
+> the GPT + SBL1 segments via CMD17/18 at power-on, and after `SBL1, Start` SBL1 itself issues
+> CMD6(SWITCH, arg `0x03b70000`)/CMD0/CMD13/CMD0 — all answered by `qemu/sdc.h`. So the controller
+> and card model are fine; `qemu/sdc.h` is a faithful port of the Unicorn `harness/pbl/sdc.py`
+> (same CMD6→R1b-busy, CMD13→R1, EXT_CSD SEC_COUNT, `IDLE_MASK`/`PARTITION_ACCESS` semantics). The
+> Unicorn harness never reached SBL1's image load (it stalled earlier at the UART transfer loop and
+> the SPMI wall), so it offers no model for this framework layer — QEMU is further along.
+>
+> **Next step:** SBL1's image-load `open` fails because no eMMC *device object* is registered in the
+> hotplug device list, even though the SDCC controller works. The CMD6/CMD0/CMD13/CMD0 sequence SBL1
+> runs before `clock_init` (callers `0x08049fd0`/`0x08047ff0`, both via the low-level issuer
+> `0x08016750`) is the card re-init that should scan and register the card as a type-2 device; it
+> does not complete the registration. Reverse that path to find why the bus→device scan never adds
+> the eMMC to `[bus+0x2c]`, or inject a registered device object. Then `open` succeeds, SBL1 reads
+> the GPT and loads `tz`; the next wall is the SBL1→TZ handoff (A7 cannot run the 64-bit QSEE),
+> bypassed to jump to the 32-bit abl at `0x8f600000` → lk2nd.
 
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 

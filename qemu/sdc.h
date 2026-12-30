@@ -367,6 +367,16 @@ static void sdc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         uint32_t arg = s->regs[SDC_ARG / 4];
         uint32_t ctrl = s->regs[SDC_DATACTRL / 4];
         uint32_t data_len = (ctrl & 1) ? s->regs[SDC_DATALEN / 4] : 0;
+        if (getenv("PBL_SDC_TRACE")) {
+            uint32_t lr = 0, pc = 0;
+            if (current_cpu) {
+                CPUARMState *env = &ARM_CPU(current_cpu)->env;
+                lr = env->regs[14];
+                pc = env->regs[15];
+            }
+            fprintf(stderr, "[SDC] %s CMD%u arg=0x%08x dlen=%u pc=0x%08x lr=0x%08x\n",
+                    s->name, cmd, arg, data_len, pc, lr);
+        }
         sdc_card_command(s, cmd, arg, data_len);
         if (v & 0x800) {
             s->status |= ST_BUSY;  /* "wait for busy" commands */
