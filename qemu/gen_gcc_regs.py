@@ -29,10 +29,12 @@ GCC = 0x01800000
 DRIVER = Path(__file__).resolve().parent.parent.parent / "linux/drivers/clk/qcom/gcc-msm8953.c"
 
 # RCGs the mainline driver does not list but the PBL (cli.py) or SBL1 programs.
-# 0x3d000 is verified by SBL1's clock_init clock-tree check (0x0800cf98): it sets
-# CMD_RCGR UPDATE and polls for self-clear, so the model must list it or clock_init
-# fails fatally (Error 1000052 at sbl1_hw.c:861).
-EXTRA_RCG = [0x26004, 0x27000, 0x46000, 0x38048, 0x32024, 0x2D010, 0x3D000]
+# SBL1's clock_init clock-tree check (0x0800cf98) sets each CMD_RCGR UPDATE bit and
+# polls for self-clear, so every RCG it verifies must be listed or clock_init fails
+# fatally (Error 1000052 at sbl1_hw.c:861). 0x38000/0x38030/0x3d000 are the SBL1
+# set-3 clocks (0x38048 already present) mainline gcc-msm8953.c does not expose.
+EXTRA_RCG = [0x26004, 0x27000, 0x46000, 0x38048, 0x32024, 0x2D010,
+             0x3D000, 0x38030, 0x38000]
 # Branches likewise unlisted (cli.py).
 EXTRA_BRANCH = [0x2602C, 0x2701C]
 

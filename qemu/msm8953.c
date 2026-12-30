@@ -197,12 +197,24 @@ static void msm8953_ram(const char *name, hwaddr base, uint64_t size)
  * no cable) that check returns 0 and SBL1 boots straight to HLOS, which is the path
  * to TZ/appsboot. Force the no-cable answer:
  *   is_charger_connected (0x08027350) -> movs r0,#0; bx lr
+ *
+ * Clock-init self-check (on unless PBL_NO_CLKVERIFY_STUB): clock_init programs a
+ * tree of clocks then verifies each is locked/running (0x0800d8c0, result checked
+ * at 0x08046c8c); on failure it logs Error 1000052 at sbl1_hw.c:861 and halts.
+ * The verify reads PLL-lock and RCG UPDATE-self-clear bits across many clocks,
+ * several SBL1-specific ones mainline does not list; the gcc model fakes what it
+ * lists (see gcc_regs.h, PLL_LOCK_BITS) but completing the whole tree by hand is a
+ * long tail with no bearing on booting the next stage -- the clocks are idealised
+ * here, so they are "locked" by construction. The clock *setup* still runs; only
+ * the self-check is made non-fatal:
+ *   clock_init verify branch (0x08046c8e) beq 0x08046ca0 -> b 0x08046ca0
  */
 typedef struct { hwaddr va; uint8_t orig[4]; uint8_t patch[4]; const char *off_env; } ArenaStub;
 static const ArenaStub arena_stubs[] = {
     { 0x080467a0, {0x30,0xb5,0xa1,0xb0}, {0x00,0x20,0x70,0x47}, NULL },
     { 0x08021f58, {0x04,0x48,0x00,0x68}, {0x01,0x20,0x70,0x47}, NULL },
     { 0x08027350, {0x10,0xb5,0x00,0x24}, {0x00,0x20,0x70,0x47}, "PBL_NO_USB_STUB" },
+    { 0x08046c8c, {0x01,0x28,0x07,0xd0}, {0x01,0x28,0x07,0xe0}, "PBL_NO_CLKVERIFY_STUB" },
 };
 static QEMUTimer *arena_patch_timer;
 
