@@ -3565,6 +3565,79 @@ None of them takes a staged caller **value** and dereferences it as an address.
 > over-read. This is the [[`tz_copy_caller_struct` puts 72 bytes of EL1 data into TZ context]]
 > shape at a larger fixed size. Still a read, still bounded — no new primitive.
 
+## abl direct-boot under QEMU, and the SMEM RAM-ptable wall (2026-12-30)
+~research #qemu #abl #smem
+
+> [!important]
+> **TZ is unreachable on this machine, so reaching abl requires bypassing TZ.** The custom
+> `-M msm8953` machine (`qemu/msm8953.c`) runs a **32-bit cortex-a7**; TZ/QSEE is an
+> **AArch64 EL3** image (loads at `0x86500000`) and cannot be executed by a 32-bit QEMU
+> guest CPU at all. The real chain is PBL → SBL1 → **TZ** → abl, so the SBL1 image-load /
+> hash-verify path (which needs the unmodelled CE-BAM crypto) only ever leads to a TZ
+> handoff that can never run here. abl itself is a **32-bit ARM** image (entry `0x8f600000`)
+> that runs fine on cortex-a7. Conclusion: to get abl booting, load abl directly and
+> bypass TZ; fake TZ's services (SMC) as they surface.
+
+### `PBL_ABL_BOOT`: load abl and reset straight to it
+
+New machine mode (`qemu/msm8953.c`, env `PBL_ABL_BOOT=1`, image via `PBL_ABL`, default
+`dumps/emmc_appsboot.mbn`). `abl_reset` (a `qemu_register_reset` handler) parses the abl ELF
+(4 program headers; PH3 code `0x8f600000` filesz `0xa059c`/memsz `0xd75d0`, PH1 data
+`0x8f688000`) and `cpu_physical_memory_write`s each PT_LOAD into DDR, then `cpu_set_pc` to the
+entry. The cortex-a7 reset default (ARM state, SVC, MMU off) is exactly what lk `_start`
+expects, so only PC is overridden. abl's `_start` runs correctly: disables MMU, skips
+relocation (loaded at link base), sets per-mode stacks (`0x8f6a5000`), clears BSS, calls
+C init.
+
+### Secure-monitor SMC stub
+
+abl runs in **Secure** state and issues `scm_call`s (lk's SMCCC wrapper at `0x8f616fd8`:
+`smc #0`, retry if `r0==1`, else read `r1..r3`). With no TZ an SMC traps to **Monitor mode**
+at `MVBAR+0x08` and spun in the ROM (`0x100290 b .`). `abl_reset` installs a minimal monitor
+handler (`MONITOR_BASE 0x8e000000`; stub at `+0x08`: `mov r0..r3,#0; movs pc,lr`) and sets
+`env->cp15.mvbar`. The two boot-time SMCs seen are `IS_CALL_AVAIL` probes (`r0=0x02000601`,
+querying FNIDs `0x02000110` then `0x02000601`); returning `r0=0` lets them complete.
+
+### The wall: `smem_ram_ptable_init_v1()` ASSERT → HALT (no SMEM)
+
+abl then halts. Evidence chain (gdb hardware breakpoints over the QEMU gdbstub):
+
+- PC pinned in lk **miniheap** `free()`/`malloc()` walking an **empty** free-list
+  (head `@0x8f6c02ac` all-zero) into the ROM vector table — the first `malloc(0x40)` runs
+  before any heap-insert, i.e. **`heap_init` never ran**.
+- That `malloc` is lk's secure-boot-fuse check in `platform/msm_shared/scm.c` (~line 1273),
+  reached from a **panic/assert** path.
+- The assert is `ASSERT FAILED at (platform/msm_shared/smem_ptable.c:306): smem_ram_ptable_init_v1()`,
+  followed by `HALT: spinning forever...` (`0x8f604390 b .`). So abl's real stop is the
+  **RAM partition table init failing because there is no SMEM**.
+
+### SMEM format abl expects (fully reversed — the fix spec)
+
+- `smem_get_base` (`0x8f602d44`): reads a pointer at **IMEM `0x0193d000`** (struct with magic
+  `0x49494953` "SIII" at +0, SMEM base at +8). Our machine returns 0 there, so abl takes the
+  **fallback base `0x86300000`** — which is inside DDR (already RAM-mapped), so SMEM can be
+  synthesised directly.
+- `smem_read_alloc_entry` (`0x8f604394`/`0x8f60450c`): heap-entry table at `base + (id+0xd)*0x10`;
+  each 16-byte entry is `{allocated@+0, offset@+4, size@+8, aux@+0xc}`; item data at
+  `base + offset`. Item id = **`0x192` (402)** = `SMEM_USABLE_RAM_PARTITION_TABLE`
+  (so heap[402] at `0x86300000 + 0x19F0`).
+- `smem_ram_ptable_init` (`0x8f604868`): reads 4-byte **version** first (v0/v1/v2 → table size
+  `0x718`/`0x818`/`0x918`), then the full table; validates **magic1 `0x9DA5E0A8` @+0x00** and
+  **magic2 `0xAF9EC4E2` @+0x04**. On success `0x8f604680` copies the header
+  `{magic1,magic2,version,resv,nparts}` to `0x8f6a511c` (+0..+0x14) and the per-partition
+  entries from +0x18 (0x48-byte stride in the processed struct). The entry walk
+  (`0x8f604a70`) selects partitions with **category (`+0x2c`) == 1** and **type (`+0x24`) ==
+  `0xe` (SYS_MEMORY) or `5`**, reading base/size from them — this is what feeds lk's memory
+  map and hence `heap_init`.
+
+### Next step (scoped)
+
+Populate SMEM at `0x86300000` in `abl_reset`: a heap entry for item 402 pointing at a
+synthesised ram-ptable (magics + version + a couple of SYS_MEMORY partitions covering our
+DDR). Then abl's memory map and heap come up and boot advances. Expect further walls after
+(more `scm_call`s, clock/UART bring-up for the console, then USB for fastboot — "abl booting
+and usb booting" is a multi-stage bring-up, now with the first stage fully mapped).
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is
