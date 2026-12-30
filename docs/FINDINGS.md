@@ -2913,13 +2913,28 @@ HLOS path and the USB enumeration is never entered. Full USB (chipidea device co
 PHY at `0x07000000`, or the ported `harness/pbl/dwc3.py` model) is only needed if lk2nd's own
 fastboot is later in scope.
 
-**Next wall = clock_init, same park as the Unicorn harness.** On the HLOS path SBL1 reaches
-`clock_init` and raises **`Error code 1000052 at sbl1_hw.c Line 861`**, fatal here: it parks in
-the error handler's RAM halt loop `b . @ 0x002244dc` (r6 = `0x1000052` error code, r7 = `861`
-line). This is the exact `0x002244dc` park the Unicorn harness documented, confirming the HLOS
-route is correct. `clock_init` (sbl1_hw.c:861) is the next thing to resolve on the way to
-QSEE/appsboot (the goal: SBL1 -> load tz + aboot from eMMC -> jump to stock abl, which chainloads
-lk2nd).
+**clock_init cleared; SBL1 reaches Image Load.** On the HLOS path SBL1 ran `clock_init`, which
+programs a clock tree and then self-verifies every clock is locked/running (`0x0800d8c0`, result
+checked at `0x08046c8c`); on failure it logged **`Error 1000052 at sbl1_hw.c:861`** and parked at
+the error-handler halt `b . @ 0x002244dc` (the exact park the Unicorn harness documented). The
+verify polls PLL-lock (`0x0800d4e4`: `[pll+0x24]` bit17, or type-4 `[pll+0]` bit30) and RCG
+UPDATE-self-clear (`0x0800cf98`) across many clocks, several SBL1-specific RCGs mainline does not
+list (`0x38000/0x38030/0x3d000`, added to `gen_gcc_regs.py`; `0x1831018` apply bit8 added to
+`stub_and`). Completing the whole tree by hand is a long tail with no bearing on the next stage and
+the clocks are idealised (faked locked via `PLL_LOCK_BITS`), so the self-check is made non-fatal by
+an arena stub (`0x08046c8e beq -> b`, off with `PBL_NO_CLKVERIFY_STUB`); the clock *setup* still
+runs. clock_init then completes (`clock_init, Delta`).
+
+**Next wall = Image Load (needs the eMMC partitions).** SBL1 advances to `Image Load, Start` and
+loads a sequence from flash — **QSEE (tz) → DEVCFG → APPSBL (aboot) → RPM → APDP** (strings at
+`0x0805734c`+). The loader is `0x08024a28`; it fails at `0x08047b6c` with **`Error 1000064 at
+sbl1_sahara.c:811`** because the modelled eMMC (SDC GPT in `qemu/sdc.h`) synthesises only the `xbl`
+partition (SBL1). Next step toward booting the stock abl: extend the SDC GPT to add the `tz` and
+`aboot` (and likely `devcfg`/`rpm`) partitions, place the stock `tz.mbn`/`emmc_appsboot.mbn`, and
+confirm SBL1's image auth passes on the real signed images (as the PBL's did for SBL1). Then the
+SBL1->TZ handoff is bypassed (A7 cannot run the 64-bit QSEE) to jump straight to the 32-bit abl at
+`0x8f600000`, which chainloads lk2nd. (goal: SBL1 -> load tz + aboot from eMMC -> jump to stock abl
+-> lk2nd.)
 
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
