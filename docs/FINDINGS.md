@@ -3078,6 +3078,27 @@ the enumerator down to the leaf. Each step confirmed against instructions and li
 > per-read steps does not either. The gdb "successes" were unrelated `0x080494f0` calls; the
 > failure is the empty config above, not timer pacing.
 
+> [!warning] Corrected: the config is NOT empty — the timer is now deterministic (2026-12-30)
+> The "empty boot-device config" conclusion above was itself a wall-clock artifact. `qemu/sbl_timer.h`
+> was reworked to advance a **purely per-read monotonic counter** (fixed step, `PBL_TIMER_STEP`,
+> default `0x100`) instead of reading `QEMU_CLOCK_VIRTUAL`, so the boot is now fully deterministic
+> and independent of gdb timing. Under that determinism, at devcreate the config `0x805f720` **is**
+> populated: `{id=0, type=6}`, and `0x080498b0` returns 1 so devcreate takes the **config path**
+> `0x0804943c` → `0x080494f0`. devcreate still returns 0, so the real failure is inside `0x080494f0`,
+> not an unset config. `boot_config_data_table_init`'s "0 Bytes" is a separate CDT read, not this
+> config.
+>
+> Static read of `0x080494f0` (single return `r5` at `0x08049588`): its main path creates the card
+> handle (`0x8049cd8`), sets the card type `[dev+8]=config.type`, runs `0x8049a74`, stores the handle
+> at `[dev+0x10]`, then at `0x0804954e` **frees `r5` and returns 0**. It returns the handle (nonzero)
+> **only** via `0x08049522`, i.e. when the card type `[dev+8]` is *already* ∈{1,2,5,6} on entry — a
+> second+ call. So the first call initialises and returns 0; a later call returns the handle. The
+> enumeration appears to need a pre-init call (likely in `boot_flash_init`) before devcreate's call,
+> or a retry, which does not happen here. **This static read is unconfirmed** — gdb is too slow to
+> reach this late function reliably even at 2 breakpoints, so the next step is QEMU-side
+> instrumentation (log `0x080494f0` entry/return and `[dev+8]` from the machine, not gdb) rather than
+> more breakpoint tracing.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb

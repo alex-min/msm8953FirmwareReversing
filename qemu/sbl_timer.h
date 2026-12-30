@@ -7,11 +7,13 @@
  * every such delay spins forever.
  *
  * The harness derived the tick from the instruction counter; QEMU (TCG, no
- * icount) has no cheap per-instruction hook, so the counter is derived from the
- * virtual clock at the real 19.2 MHz GPT rate, with a monotonic floor so a
- * one-shot timestamp read and a tight busy-wait both see time advance. During a
- * busy loop the vCPU runs and virtual time advances, so delays elapse in
- * roughly their real (short) duration.
+ * icount) has no cheap per-instruction hook. Deriving the counter from the
+ * virtual clock made the boot non-deterministic under gdb: a breakpoint stall
+ * advances QEMU_CLOCK_VIRTUAL (wall-clock) while the vCPU is frozen, so the next
+ * read jumps far ahead and delay/timeout maths behaves differently than at full
+ * speed. The counter is therefore advanced purely per read (a fixed step each
+ * read), which is fully deterministic and independent of gdb timing, matching
+ * the harness's instruction-counter model. PBL_TIMER_STEP overrides the step.
  *
  * 0x0b021000 is the APCS timer region (0x0b000000-0x0b200000); the PBL used a
  * different frame at 0x0b120000 (modelled by STUB_OR in msm8953.c). Only the
@@ -25,18 +27,21 @@
 #define TIMER_HZ     19200000ull   /* GPT frequency the delay maths assumes */
 
 typedef struct {
-    uint64_t last;  /* monotonic floor: the counter never goes backwards */
+    uint64_t last;  /* monotonic counter: advances a fixed step per read */
+    uint64_t step;  /* ticks added per read (PBL_TIMER_STEP, default 0x100) */
 } Timer;
 
 static uint64_t sbl_timer_now(Timer *t)
 {
-    uint64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    uint64_t ticks = ns / (1000000000ull / TIMER_HZ);  /* ns -> 19.2 MHz ticks */
-    if (ticks <= t->last) {
-        ticks = t->last + 1;  /* guarantee forward progress per read */
+    if (!t->step) {
+        const char *s = getenv("PBL_TIMER_STEP");
+        t->step = s ? (uint64_t)strtoull(s, NULL, 0) : 0x100;
+        if (!t->step) {
+            t->step = 0x100;
+        }
     }
-    t->last = ticks;
-    return ticks;
+    t->last += t->step;
+    return t->last;
 }
 
 static uint64_t sbl_timer_read(void *opaque, hwaddr off, unsigned size)
