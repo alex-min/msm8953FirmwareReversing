@@ -171,6 +171,10 @@ static void msm8953_mmio_write(void *opaque, hwaddr off, uint64_t val,
 {
     Msm8953Mmio *s = opaque;
     uint32_t wa = (uint32_t)off;
+    if (getenv("PBL_UARTDM_TRACE") && (wa & 0xfff) == 0xa8) {
+        fprintf(stderr, "[UARTDM-CR] base=0x%08x <- 0x%08x\n",
+                wa & ~0xfffu, (uint32_t)val);
+    }
     if (getenv("PBL_USB_TRACE") &&
         ((wa >= 0x07000000 && wa < 0x07200000) ||
          (wa >= 0x00079000 && wa < 0x0007a000))) {
