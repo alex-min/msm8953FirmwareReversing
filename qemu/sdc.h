@@ -26,6 +26,8 @@
 #define SDC_CLEAR      0x38  /* write-1-to-clear STATUS bits */
 #define SDC_FIFO       0x400
 #define SDC_FIFO_WIN   0x200
+#define SDC_FIFO_ALT   0x80   /* PL180 MCIFIFO window; SBL1 PIO reads data here */
+#define SDC_FIFO_ALT_WIN 0x40
 #define SDC_WINDOW     0x1000
 
 #define MCI_CPSM_ENABLE (1u << 10)  /* MCI_CMD bit10: issue command (mmci.h) */
@@ -332,7 +334,8 @@ static uint64_t sdc_read(void *opaque, hwaddr off, unsigned size)
         }
         return v;
     }
-    if (off >= SDC_FIFO && off < SDC_FIFO + SDC_FIFO_WIN) {
+    if ((off >= SDC_FIFO && off < SDC_FIFO + SDC_FIFO_WIN) ||
+        (off >= SDC_FIFO_ALT && off < SDC_FIFO_ALT + SDC_FIFO_ALT_WIN)) {
         uint32_t v = 0;
         if (s->data && s->data_pos + 4 <= s->data_len) {
             v = ldl_le_p(s->data + s->data_pos);
