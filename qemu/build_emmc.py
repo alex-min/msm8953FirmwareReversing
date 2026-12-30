@@ -53,13 +53,33 @@ SBL1_GUIDS = [
 # in SBL1's array, so it gets its own well-known APPSBL entry. The two GUIDs
 # gdisk doesn't recognise ([5],[9]) carry devcfg/keymaster as a working guess,
 # refined from the boot log. Empty partitions still give SBL1 a GPT entry.
+# Synthesised CDT (Configuration Data Table). boot_config_data_table_init
+# (sbl1 0x08026fb4) reads 0x36 bytes from offset 0 of the cdt partition into a
+# RAM buffer and gates on exactly two things: a "CDT\0" magic (LE32 0x00544443)
+# at offset 0, and a LE16 field at offset 0xe that must be nonzero and < 0x400
+# (its zero/too-big path logs "Error: CDT is not programmed" at
+# boot_config_emmc.c:157). When that field is <= 0xe the per-block parse loop is
+# skipped entirely, so a header-only CDT with the stock platform id (11) passes
+# cleanly. The real DDR CDB is moot here (DDR init is stubbed in the machine),
+# so no config blocks are emitted. Offsets 4/6/0xa carry version 3 and the two
+# CDB offsets for faithfulness; only magic and 0xe are read by this SBL1.
+def make_cdt():
+    b = bytearray(0x36)
+    b[0:4] = b"CDT\x00"              # magic
+    struct.pack_into("<H", b, 0x04, 3)      # version 3
+    struct.pack_into("<I", b, 0x06, 0x0e)   # cdb1 (platform) offset
+    struct.pack_into("<I", b, 0x0a, 0x0e)   # cdb2 (ddr) offset
+    struct.pack_into("<H", b, 0x0e, 11)     # platform id 11 (<=0xe: loop skipped)
+    return bytes(b)
+
+
 ABOOT = raw_guid("400FFDCD-22E0-47E7-9A23-F16ED9382388")  # Android APPSBL
 PARTS = [
     ("xbl",    XBL,            "sbl1.mbn"),           # SBL1
     ("tz",     SBL1_GUIDS[0],  "tz.mbn"),             # QSEE/tz  (loaded first)
     ("rpm",    SBL1_GUIDS[1],  "rpm.mbn"),            # RPM
     ("ddr",    SBL1_GUIDS[2],  None),                 # DDR
-    ("cdt",    SBL1_GUIDS[3],  None),                 # CDT
+    ("cdt",    SBL1_GUIDS[3],  make_cdt()),           # CDT (synthesised)
     ("ramdump",SBL1_GUIDS[4],  None),                 # RAM dump
     ("devcfg", SBL1_GUIDS[5],  "devcfg.mbn"),         # (gdisk-unknown) guess
     ("sec",    SBL1_GUIDS[6],  None),                 # SEC
@@ -87,7 +107,9 @@ def build():
     lba = data_start
     entries = bytearray(N_ENTRIES * ENTRY_SIZE)
     for i, (name, tguid, src) in enumerate(PARTS):
-        if src:
+        if isinstance(src, (bytes, bytearray)):
+            raw = bytes(src)
+        elif src:
             raw = (DUMPS / src).read_bytes()
         else:
             raw = b""
@@ -158,7 +180,8 @@ def build():
           f"content ends LBA {content_end})", file=sys.stderr)
     for i, (name, tguid, src) in enumerate(PARTS):
         first, raw = blobs[i]
-        print(f"  {name:7s} LBA {first:6d}  {len(raw):8d} B  {src or '(empty)'}",
+        label = "(synth)" if isinstance(src, (bytes, bytearray)) else (src or "(empty)")
+        print(f"  {name:7s} LBA {first:6d}  {len(raw):8d} B  {label}",
               file=sys.stderr)
     print(f"DISK_SECTORS = {total}", file=sys.stderr)
 
