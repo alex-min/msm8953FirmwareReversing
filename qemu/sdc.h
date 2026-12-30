@@ -72,6 +72,11 @@ static uint32_t sdc_crc32(const uint8_t *p, size_t n)
 }
 
 typedef struct {
+    /* File-backed mode: a complete raw GPT disk image served block-for-block.
+     * When disk != NULL the synthesised GPT below is unused. */
+    uint8_t *disk;
+    uint64_t disk_len;
+
     bool has_xbl;       /* synthesise an xbl partition entry */
     uint8_t *raw;       /* the SBL1 blob, placed at GPT_FIRST_LBA */
     size_t raw_len;
@@ -110,9 +115,15 @@ static void emmc_build_header(Emmc *d, uint8_t *out, uint64_t my_lba,
     memcpy(out, h, 92);
 }
 
-static void emmc_init(Emmc *d, bool has_xbl, uint8_t *raw, size_t raw_len)
+static void emmc_init(Emmc *d, bool has_xbl, uint8_t *raw, size_t raw_len,
+                      uint8_t *disk, uint64_t disk_len)
 {
     memset(d, 0, sizeof(*d));
+    if (disk) {
+        d->disk = disk;
+        d->disk_len = disk_len;
+        return;  /* file carries its own GPT; nothing to synthesise */
+    }
     d->has_xbl = has_xbl;
     d->raw = raw;
     d->raw_len = raw_len;
@@ -166,6 +177,18 @@ static const uint8_t *emmc_special(Emmc *d, uint32_t lba)
 /* Read `size` bytes starting at block `lba` into `out` (zero-padded). */
 static void emmc_read(Emmc *d, uint32_t lba, uint32_t size, uint8_t *out)
 {
+    if (getenv("PBL_SDC_TRACE")) {
+        fprintf(stderr, "[SDC] read lba=%u (0x%x) size=%u\n", lba, lba, size);
+    }
+    if (d->disk) {
+        uint64_t boff = (uint64_t)lba * SDC_BLOCK;
+        memset(out, 0, size);
+        if (boff < d->disk_len) {
+            uint64_t avail = d->disk_len - boff;
+            memcpy(out, d->disk + boff, avail < size ? avail : size);
+        }
+        return;
+    }
     uint32_t done = 0;
     while (done < size) {
         uint8_t block[SDC_BLOCK];
@@ -367,12 +390,13 @@ static const MemoryRegionOps sdc_ops = {
 };
 
 static void sdc_create(MemoryRegion *sysmem, hwaddr base, const char *name,
-                       bool has_xbl, uint8_t *raw, size_t raw_len)
+                       bool has_xbl, uint8_t *raw, size_t raw_len,
+                       uint8_t *disk, uint64_t disk_len)
 {
     Sdc *s = g_new0(Sdc, 1);
     s->base = base;
     s->name = name;
-    emmc_init(&s->img, has_xbl, raw, raw_len);
+    emmc_init(&s->img, has_xbl, raw, raw_len, disk, disk_len);
 
     MemoryRegion *mr = g_new(MemoryRegion, 1);
     memory_region_init_io(mr, NULL, &sdc_ops, s, name, SDC_WINDOW);

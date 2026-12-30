@@ -2925,16 +2925,39 @@ the clocks are idealised (faked locked via `PLL_LOCK_BITS`), so the self-check i
 an arena stub (`0x08046c8e beq -> b`, off with `PBL_NO_CLKVERIFY_STUB`); the clock *setup* still
 runs. clock_init then completes (`clock_init, Delta`).
 
-**Next wall = Image Load (needs the eMMC partitions).** SBL1 advances to `Image Load, Start` and
-loads a sequence from flash — **QSEE (tz) → DEVCFG → APPSBL (aboot) → RPM → APDP** (strings at
-`0x0805734c`+). The loader is `0x08024a28`; it fails at `0x08047b6c` with **`Error 1000064 at
-sbl1_sahara.c:811`** because the modelled eMMC (SDC GPT in `qemu/sdc.h`) synthesises only the `xbl`
-partition (SBL1). Next step toward booting the stock abl: extend the SDC GPT to add the `tz` and
-`aboot` (and likely `devcfg`/`rpm`) partitions, place the stock `tz.mbn`/`emmc_appsboot.mbn`, and
-confirm SBL1's image auth passes on the real signed images (as the PBL's did for SBL1). Then the
-SBL1->TZ handoff is bypassed (A7 cannot run the 64-bit QSEE) to jump straight to the 32-bit abl at
-`0x8f600000`, which chainloads lk2nd. (goal: SBL1 -> load tz + aboot from eMMC -> jump to stock abl
--> lk2nd.)
+**Image Load reached; a real eMMC image is now built and mounted.** SBL1 advances to `Image Load,
+Start` and loads a sequence from flash — **QSEE (tz) → DEVCFG → APPSBL (aboot) → RPM → APDP**
+(strings at `0x0805734c`+) — then fails at `0x08047b6c` with **`Error 1000064 at sbl1_sahara.c:811`**.
+`0x08047b6c` is a shared *report-image-load-failure* stub (logs line 811, parks); the real loader
+is the `boot_config.c`-driven flow at `0x08021c98`, reached from `0x08021c6c`.
+
+> [!note] How SBL1 resolves an image partition (settled 2026-12-30)
+> The image descriptor's `[+0x38]` points at a **partition *type* GUID**; the first image SBL1 loads
+> wants `A053AA7F-40B8-4B1C-BA08-2F68AC71A4F4` (= QSEE/tz). SBL1 holds an 11-entry GUID array in its
+> DATA segment at `0x0805ec75`; `gdisk`'s type database names them (QSEE/tz, RPM, DDR, CDT, RAM-dump,
+> SEC, DPO, APDP, misc1, + two gdisk-unknown = devcfg/keymaster guesses). The `xbl` (SBL1) type GUID
+> `DEA0BA2C-CBDD-4805-B4F9-F428251C3E98` and aboot's `400FFDCD-22E0-47E7-9A23-F16ED9382388` are
+> separate (aboot is **not** in SBL1's array — SBL1 loads it later/differently).
+
+`qemu/build_emmc.py` builds a compact **real GPT disk** (`dumps/emmc.img`, ~4 MiB, gitignored) from
+the stock `.mbn` files: `xbl`=sbl1, `tz`=tz, `rpm`=rpm, `devcfg`/`km`/`aboot` placed by GUID, rest
+empty. `qemu/sdc.h` gained a **file-backed mode** (serves the image block-for-block, no synthesis;
+falls back to the synthesised xbl-only GPT when `dumps/emmc.img` is absent, override `PBL_EMMC`);
+`EXT_CSD` SEC_COUNT follows the file size. **Verified:** the PBL now reads the real GPT (LBA 1/2/34)
+and boots SBL1's ELF segments straight out of the image (`PBL_SDC_TRACE=1`).
+
+> [!caution] New wall = SBL1 does **zero** eMMC I/O during Image Load — it falls to Sahara
+> With the image mounted, SBL1 *still* errors identically. The `PBL_SDC_TRACE` shows every SDC read
+> is the PBL's SBL1 load at power-on; after `Image Load, Start` there is **no SDC activity at all**.
+> So SBL1 never reads the GPT itself — its image loader goes straight down the **Sahara (USB/EDL)**
+> path (`sbl1_sahara.c`), which fails with no USB host. The image being present does not help until
+> SBL1's boot-device selection/`boot_flash_init` is made to actually probe the eMMC. **Next step:**
+> find where SBL1 chooses boot device = eMMC vs Sahara (it already logs `Booting up to HLOS` and
+> `boot_flash_init, Delta` with 0 I/O), and why `boot_flash_init` never issues a single eMMC command
+> — likely a missing CDT/shared-data input that leaves flash marked unavailable. Once SBL1 reads
+> `tz` from eMMC, the next wall is the SBL1→TZ handoff (A7 cannot run the 64-bit QSEE), bypassed to
+> jump to the 32-bit abl at `0x8f600000`, which chainloads lk2nd. (goal: SBL1 → load tz + aboot from
+> eMMC → jump to stock abl → lk2nd.)
 
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
