@@ -3172,6 +3172,30 @@ Top-down trace of the open (done, deterministic timer):
 > `0x08036bb4` partition parse) to see which returns the error and what card I/O it issues — but note
 > this is a multi-gate bring-up, so expect several more model gaps before `open(tz)` returns a handle.
 
+> [!danger] The enumeration is a multi-gate subsystem; per-gate patching does not converge (2026-12-30)
+> Resolving the gates in order confirms this is SBL1's whole `fs_blockdev`/SDCC card-bring-up
+> subsystem, not a short list:
+> - **Gate 1 — probe `0x080494f0`:** fails (first-call frees the handle, returns 0). A single arena
+>   patch fixes it faithfully: `0x0804954e` `2846` (`mov r0,r5`) → `1ae0` (`b 0x08049586`), so
+>   `0x080494f0` returns the live handle (`0x08070288`) instead of freeing it. **Verified**: with the
+>   patch, devcreate returns the handle and the probe succeeds — but the boot still stops at Image
+>   Load, because the next gate fails.
+> - **Gate 2 — register `0x080369d0` (inside finalize `0x0803713c`):** returns 0 → finalize returns
+>   -1. It allocates the device object (`0x08037d1c`) only when the probe **and** two more bus-vtable
+>   calls return 0. With gate 1 patched the probe returns 0, but `0x080209bc` (bus **vtable+0x28**)
+>   returns -1, so no object is allocated and registration fails.
+> - These dispatchers (`0x080209bc`=+0x28, `0x08020a60`=+0x38 card-detect, `0x08020a7c`=+0x24,
+>   `0x08020a98`=vtable[0], `0x080209e4`=+0x30) are the SDCC bus driver's methods; several do card
+>   I/O our model does not satisfy the way the framework expects. Each one fixed reveals the next.
+>
+> **Conclusion / strategy.** Arena-patching gate by gate is not a fast path. The realistic routes
+> to lk2nd are either (a) a proper eMMC **card-model** overhaul in `qemu/sdc.h` so the bus-driver
+> vtable methods pass naturally (faithful, but needs reversing what each method reads), or (b) a
+> **higher-level bypass**: have the emulator place `aboot` (and, if needed, `tz`) in DDR directly
+> and patch SBL1 to jump past the whole image-load/enumeration to the 32-bit abl entry
+> `0x8f600000` → lk2nd (fastest, since the SBL1→TZ 64-bit handoff must be bypassed anyway). The
+> gate-1 patch above is kept here as a verified building block, not committed to the machine.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb
