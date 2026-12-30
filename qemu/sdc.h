@@ -28,6 +28,8 @@
 #define SDC_FIFO_WIN   0x200
 #define SDC_WINDOW     0x1000
 
+#define MCI_CPSM_ENABLE (1u << 10)  /* MCI_CMD bit10: issue command (mmci.h) */
+
 /* STATUS bits (PL180 / Linux mmci names). */
 #define ST_CMDTIMEOUT     (1u << 2)
 #define ST_CMDREND        (1u << 6)
@@ -374,12 +376,14 @@ static void sdc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                 lr = env->regs[14];
                 pc = env->regs[15];
             }
-            fprintf(stderr, "[SDC] %s CMD%u arg=0x%08x dlen=%u pc=0x%08x lr=0x%08x\n",
-                    s->name, cmd, arg, data_len, pc, lr);
+            fprintf(stderr, "[SDC] %s CMD%u cmdreg=0x%08x arg=0x%08x dlen=%u pc=0x%08x lr=0x%08x\n",
+                    s->name, cmd, v, arg, data_len, pc, lr);
         }
-        sdc_card_command(s, cmd, arg, data_len);
-        if (v & 0x800) {
-            s->status |= ST_BUSY;  /* "wait for busy" commands */
+        if (v & MCI_CPSM_ENABLE) {
+            sdc_card_command(s, cmd, arg, data_len);
+            if (v & 0x800) {
+                s->status |= ST_BUSY;  /* "wait for busy" commands */
+            }
         }
     } else if (off == SDC_CLEAR) {
         s->status &= ~v;
