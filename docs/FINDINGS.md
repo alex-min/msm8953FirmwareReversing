@@ -3249,6 +3249,66 @@ Top-down trace of the open (done, deterministic timer):
 > boot_config reads (partition/LBA and the CDT magic/validation) and either synthesize a minimal
 > valid CDT or make the read return "absent" the way it tolerated before.
 
+### CDT wall resolved; Image Load fails at TZ hash-verify (CE-BAM unmodelled) (2026-12-30)
+
+~research #sbl1 #cdt #imageload #crypto #bam
+
+**CDT resolved — synthesised a valid CDT partition.** `boot_config_data_table_init`
+(`0x08026fb4`) reads `0x36` (54) bytes from offset 0 of the `cdt` partition into RAM
+`0x0806c3ee` and gates on exactly two things, both pinned statically:
+
+- A `"CDT\0"` magic: `0x08005d58` reads the first 4 bytes as a LE32 and the caller compares it
+  to `0x00544443` (`0x08027070`); mismatch → `Error: CDT is not programmed`
+  (`boot_config_emmc.c:157`, code 71) at `0x08027076`.
+- A LE16 field at offset `0xe` (the error string calls it the Platform ID): must be **nonzero**
+  (else the same error path at `0x0802709e`, line `0xa8`) and **`< 0x400`**. When it is `<= 0xe`
+  the per-block parse loop (`0x080270b8`) is **skipped entirely**, so a header-only CDT is
+  accepted cleanly.
+
+`qemu/build_emmc.py` now emits a 54-byte header-only CDT (magic, version 3 @`0x4`, platform id
+11 @`0xe`) into the `cdt` partition. SBL1 parses it and prints the historical
+`CDT version:3,Platform ID:11,Major ID:1,Minor ID:0,Subtype:0`, skips the block loop, and
+advances past `boot_config_data_table_init` (`Delta - (54 Bytes)`). DDR init is already stubbed,
+so the boot reaches **`Image Load, Start`**.
+
+**New wall — `Error code 37000006 at boot_config.c Line 227`.** The whole chain was traced with
+`gdb-multiarch` over the QEMU gdbstub (hardware breakpoints are mandatory — the PBL copies the
+SBL1 image into the arena at runtime, so any **software** breakpoint set at reset is overwritten
+by the image load and never fires; `hbreak` survives). The error is the first image load
+(**image id 7**, passed as `[descriptor+0x10]`), the ELF/sec-image loader:
+
+- `boot_config.c:227` (`0x08021c02`): `orr r2, r0, #0x37000000; movs r1, #0xe3` — error class
+  `0x37000000 | (r0 & 0xffff)`, here `r0 = 6` from the loader `0x08021228` → `0x0802657c` →
+  `0x0804b168`.
+- `0x0804b168` (ELF loader) → `0x0804b2d8` (open/verify) → `0x0804a368` → `0x0801eee0` →
+  vtable call `[[param+0x14]+8]` = **`0x0804b5c4`** (the hash+cert segment parser) returns 6.
+- Inside `0x0804b5c4` the phdr it was handed validates fine (ELF header @DDR `0x8672c5a0`,
+  prog-headers `0x1a0` B, hash segment `0x1800` B, sig `0x100` B — all read correctly from the
+  tz partition). It then enters the per-entry **hash-table verify** loop; `0x0804ba7c` returns 6
+  (line `0x2dc` = 732) because its per-segment hash driver **`0x0804b96c`** returns 6.
+- `0x0804b96c` drives a crypto/hash vtable held in the loader context (magic `0x50425342` at
+  `0x08057bb0`, then 7 function pointers). It is called with `type=2` (SHA-256), `data=0x8672c86c`,
+  `len=0x393`. The **very first** vtable call `blx [ctx+4]` = **`0x0800c4a8`** (init-check)
+  returns **1**, so no data is ever hashed — `0x0804b96c` returns 6 immediately.
+- `0x0800c4a8` calls `0x0800b2d6` (→`0x0800a9a4`, returns 0, OK) then `0x0800b308`
+  (→**`0x0800afc0`**), which returns nonzero.
+
+> [!danger] The wall is the **unmodelled CE-BAM DMA engine** (MMIO `0x00704000`).
+> `0x0800afc0` is SBL1's crypto-engine init. It builds a device-config struct {base `0x00704000`,
+> size `0x2000`, flags 6} and calls `0x0801f1bc` to open a **BAM** (Bus Access Manager / DMA)
+> instance at `0x00704000`, then `0x0800edbc` / `0x0800ed90` to configure its pipes (descriptor
+> ring, buffer `0x867198b8` in DDR). Each step returns 1 (fail) because the BAM status registers
+> at `0x00704000` read back 0 in the QEMU machine. A whole-image scan of the SBL1 crypto driver
+> confirms it references **`0x0073a000`** (the CE we already model, ×11), plus BAM/DMA pages
+> `0x00704000` (×2), `0x00720000` (×4) and `0x00730000` (×6). So SBL1 streams the image bytes to
+> the SHA-256 engine over **BAM DMA**, not the PIO `CRYPTO_DATA_IN` FIFO the PBL used — our
+> `qemu/crypto.h` (FIFO-fed) never sees the data. **Next sub-project: model the CE-BAM** (pipe
+> registers at `0x00704000`, descriptor fetch/consume, and the hand-off into the existing CE SHA
+> model at `0x0073a000`) so SBL1's TZ segment-hash verification runs and passes with the real
+> signed `tz.mbn`. This is the SBL1 analogue of the PBL crypto model and is a multi-step effort,
+> not a quick fix. Faithfulness: the data *is* present and the hashes in `tz.mbn` are genuine, so
+> a correct BAM+SHA model makes verification pass without any bypass.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb
