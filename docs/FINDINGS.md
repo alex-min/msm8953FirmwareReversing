@@ -2901,11 +2901,25 @@ detect `0x08040e2c` as the old No-PMI path: now that `table[1]` exists it reads 
 decodes **bits[5:3]** into a USB state, and its loop `0x08044618` waits for state **1**. Model
 `pm_reg(sid 2/3, periph 0x13, reg 0x0d) = 0x08` (bits[5:3]=001, USB present); the loop exits.
 
-**Next wall (USB controller/PHY).** SBL1 then prints `usb: PMIC CC error` / `usb: PLL lock failed`
-and spins at `0x08043f10` polling a USB-controller register at **`0x0700c40c`** (uxth of the low
-16 bits; `0x07000000` is the MSM8953 USB/QUSB2-PHY block, unmodelled → the PLL-lock bit never
-sets). Bringing up USB enumeration needs the chipidea USB device controller + QUSB2 PHY modelled
-(or the PLL-lock/enumeration status faked). That is the next step toward aboot.
+**USB enumeration is the charger/dload branch, not the HLOS path (routed around).** The
+`usb:init` enumeration is only reached on the *charger-boot* branch. SBL1's boot-mode decision
+`0x08022db6` calls "charger connected?" `0x08027350` (returns 1 for charger states {2,4,5,8},
+read from a cached state at `*(*(0x806a484+0x2c))`) and, if set, `blx` into the charger/dload path
+that brings up USB and blocks forever enumerating to an absent host; if clear it falls to the
+normal HLOS boot `0x080082ce`. The modelled charger made that check report connected. On a real
+power-on with a battery and no cable it returns 0, so the faithful fix is the arena stub
+`0x08027350 -> movs r0,#0; bx lr` (`msm8953.c`, off with `PBL_NO_USB_STUB`): SBL1 now takes the
+HLOS path and the USB enumeration is never entered. Full USB (chipidea device controller + QUSB2
+PHY at `0x07000000`, or the ported `harness/pbl/dwc3.py` model) is only needed if lk2nd's own
+fastboot is later in scope.
+
+**Next wall = clock_init, same park as the Unicorn harness.** On the HLOS path SBL1 reaches
+`clock_init` and raises **`Error code 1000052 at sbl1_hw.c Line 861`**, fatal here: it parks in
+the error handler's RAM halt loop `b . @ 0x002244dc` (r6 = `0x1000052` error code, r7 = `861`
+line). This is the exact `0x002244dc` park the Unicorn harness documented, confirming the HLOS
+route is correct. `clock_init` (sbl1_hw.c:861) is the next thing to resolve on the way to
+QSEE/appsboot (the goal: SBL1 -> load tz + aboot from eMMC -> jump to stock abl, which chainloads
+lk2nd).
 
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 

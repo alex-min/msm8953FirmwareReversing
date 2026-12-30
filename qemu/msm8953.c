@@ -178,20 +178,31 @@ static void msm8953_ram(const char *name, hwaddr base, uint64_t size)
 }
 
 /*
- * DDR bring-up stubs, applied to the SBL1 image in the arena once the PBL has
- * authenticated and loaded it. Patching the eMMC image would fail the PBL's
- * SHA-256 check; patching the arena after the hash does not. SBL1's DDR path
- * needs a DAL resource the empty CDT never registers (sbl1_mc.c:1346) and then
- * drives DDR PHY training that this machine does not model -- both moot here,
- * since DRAM is mapped directly (DDR_BASE). Each patch makes a function return:
+ * SBL1 arena stubs, applied once the PBL has authenticated and loaded SBL1 into
+ * the arena. Patching the eMMC image would fail the PBL's SHA-256 check;
+ * patching the arena after the hash does not. All are applied the moment the PC
+ * first enters the arena, long before any stubbed function runs.
+ *
+ * DDR bring-up (on unless PBL_NO_DDR_STUB): SBL1's DDR path needs a DAL resource
+ * the empty CDT never registers (sbl1_mc.c:1346) and then drives DDR PHY
+ * training this machine does not model -- both moot, since DRAM is mapped
+ * directly (DDR_BASE). Each patch makes a function return:
  *   sbl1_ddr_set_params phase (0x080467a0) -> movs r0,#0; bx lr   (skip params)
  *   "skip DDR training?" predicate (0x08021f58) -> movs r0,#1; bx lr (always skip)
- * Disable with PBL_NO_DDR_STUB to observe the raw DDR walls.
+ *
+ * Charger-boot (on unless PBL_NO_USB_STUB): with the PMIC charger modelled, SBL1's
+ * boot-mode decision at 0x08022db6 reads "charger connected?" (0x08027350) and, if
+ * set, branches into the charger/dload path, which brings up USB and blocks forever
+ * enumerating to a USB host this machine has none of. On a plain power-on (battery,
+ * no cable) that check returns 0 and SBL1 boots straight to HLOS, which is the path
+ * to TZ/appsboot. Force the no-cable answer:
+ *   is_charger_connected (0x08027350) -> movs r0,#0; bx lr
  */
-typedef struct { hwaddr va; uint8_t orig[4]; uint8_t patch[4]; } ArenaStub;
+typedef struct { hwaddr va; uint8_t orig[4]; uint8_t patch[4]; const char *off_env; } ArenaStub;
 static const ArenaStub arena_stubs[] = {
-    { 0x080467a0, {0x30,0xb5,0xa1,0xb0}, {0x00,0x20,0x70,0x47} },
-    { 0x08021f58, {0x04,0x48,0x00,0x68}, {0x01,0x20,0x70,0x47} },
+    { 0x080467a0, {0x30,0xb5,0xa1,0xb0}, {0x00,0x20,0x70,0x47}, NULL },
+    { 0x08021f58, {0x04,0x48,0x00,0x68}, {0x01,0x20,0x70,0x47}, NULL },
+    { 0x08027350, {0x10,0xb5,0x00,0x24}, {0x00,0x20,0x70,0x47}, "PBL_NO_USB_STUB" },
 };
 static QEMUTimer *arena_patch_timer;
 
@@ -209,6 +220,9 @@ static void arena_patch_tick(void *opaque)
         cpu_physical_memory_read(arena_stubs[0].va, buf, sizeof(buf));
         if (memcmp(buf, arena_stubs[0].orig, sizeof(buf)) == 0) {
             for (size_t i = 0; i < ARRAY_SIZE(arena_stubs); i++) {
+                if (arena_stubs[i].off_env && getenv(arena_stubs[i].off_env)) {
+                    continue;
+                }
                 cpu_physical_memory_write(arena_stubs[i].va,
                                           arena_stubs[i].patch,
                                           sizeof(arena_stubs[i].patch));
