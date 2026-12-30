@@ -3630,13 +3630,37 @@ abl then halts. Evidence chain (gdb hardware breakpoints over the QEMU gdbstub):
   `0xe` (SYS_MEMORY) or `5`**, reading base/size from them — this is what feeds lk's memory
   map and hence `heap_init`.
 
-### Next step (scoped)
+### SMEM wall cleared; next wall is the console UART (device base NULL)
 
-Populate SMEM at `0x86300000` in `abl_reset`: a heap entry for item 402 pointing at a
-synthesised ram-ptable (magics + version + a couple of SYS_MEMORY partitions covering our
-DDR). Then abl's memory map and heap come up and boot advances. Expect further walls after
-(more `scm_call`s, clock/UART bring-up for the console, then USB for fastboot — "abl booting
-and usb booting" is a multi-stage bring-up, now with the first stage fully mapped).
+Done: `abl_reset` now writes an SMEM heap entry for item `0x192` at `0x86300000 + 0xd0 +
+0x192*0x10` pointing at a synthesised ram-ptable (magics `0x9DA5E0A8`/`0xAF9EC4E2`,
+version 1) at `0x86300000 + 0x2000`. `smem_ram_ptable_init` returns success on the magic
+match alone, so the assert passes and abl advances well past it. (The partition entries are
+left empty for now — not needed to clear the assert; populate them when lk's memory map
+needs real SYS_MEMORY ranges.)
+
+Post-SMEM progress and the new wall, traced with gdb + a `PBL_TIMER_TRACE` counter in the
+timer model:
+
+- abl runs its busy-wait **delay** (`0x8f611f24`: read QTIMER `0x0b021000`, wait until
+  `now >= now0 + ticks`). The QTIMER model (`qemu/sbl_timer.h`) advances a fixed step per
+  read; a delay completes in `ticks/step` reads. Works for the delays seen (e.g. `0x775`).
+- The real stall is an **outer poll loop** (`0x8f6131a8`): `delay(1); while (([r6+0xb4] &
+  0x80) == 0);`. This is lk's **console puts** (the function at `0x8f612fb4` counts `\n` in
+  the string, writes the byte at `r6+0xa4`, polls the TX-ready bit 7 at `r6+0xb4`), but
+  **`r6` (the console device base) is passed in as NULL** — so it polls `[0x000000b4]`
+  (ROM) forever. abl got far enough to attempt console output, but lk's UART console was
+  never registered with a valid base.
+
+> [!note]
+> This is real forward motion: abl now executes a long stretch of lk init (past SMEM, through
+> the delay path) and only stalls at console bring-up. The register offsets it uses
+> (`+0xa4` TX data, `+0xb4` bit7 TX-ready) do **not** match the modelled BLSP UART
+> (`0x078af000`, TX at `+0x100`), so abl's console is a different UART path/base. Next:
+> find where `r6` (console device) should come from and make lk's UART console init succeed
+> (likely a UART-DM probe reading a status/geometry register our model must serve), so the
+> base is non-NULL and console output appears. After that: the remaining peripheral cascade
+> and finally USB/fastboot for "usb booting".
 
 ## Harness scope and what "complete" means (2026-12-27)
 
