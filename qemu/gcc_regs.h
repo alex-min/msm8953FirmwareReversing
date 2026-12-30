@@ -35,6 +35,7 @@ static const uint32_t gcc_rcg[] = {
     0x01838048,
     0x0183a00c,
     0x0183c020,
+    0x0183d000,
     0x0183f00c,
     0x0183f020,
     0x0183f05c,

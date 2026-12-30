@@ -100,7 +100,7 @@ static const struct { hwaddr addr; uint32_t mask; } stub_or[] = {
 static const struct { hwaddr addr; uint32_t mask; } stub_and[] = {
     { 0x0b111050, 0x00000001 },  /* APCS cluster apply bit0 (full-init path) */
     { 0x0b1d1050, 0x00000001 },  /* second APCS cluster frame */
-    { 0x01831018, 0x00000080 },  /* GCC clock-config apply bit7 */
+    { 0x01831018, 0x00000180 },  /* GCC clock-config apply bits 7,8 (SBL1 clock_init polls bit8) */
 };
 
 static uint32_t mmio_raw(Msm8953Mmio *s, uint32_t addr)
