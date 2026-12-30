@@ -3133,6 +3133,27 @@ now-deterministic timer so traces match full speed.
   is reached once, late, so arm its breakpoint only after Image Load starts) to find where inside
   the open the handle becomes null, rather than guessing from the devcreate leaf.
 
+Top-down trace of the open (done, deterministic timer):
+
+- `0x0802e048(0x1b)` → `0x08035288(0x1b)`; if that returns -1 the open returns 0 (the null handle).
+- `0x08035288` reads the boot reason (5 → type `r5=1`, mode `r8=0`), inits the hotplug framework
+  once (`0x08023630`, i.e. the loop `0x08037eb4(type=1, mode=0)` — the exact poll context traced
+  earlier), looks up the slot `0x0804ef64[0x1b]=12` (valid, <13), then uses the **registered**
+  device for that slot; it returns -1 when no device is registered.
+- So the whole chain reduces to: the hotplug poll must register an eMMC device. The probe
+  (`0x08020a98` → `0x08020e70` → devcreate) is only the **first** gate of the poll's success path.
+
+> [!warning] Ruled out: the devcreate/two-call path is not the whole story (2026-12-30)
+> `0x08049cd8` **does** return a valid handle (`0x08070288`) under the deterministic timer, and
+> patching **every** `0x08049522` so `0x080494f0` returns that handle (forcing the probe to
+> succeed) **still does not get past Image Load**. So registration fails at a **later gate** in the
+> poll success path, after the probe: `0x08037fcc` calls `0x08020a7c` (bus vtable+0x24, with the
+> handle `[entry+0x20]`) which must return 1, then (mode 0) card-detect again, then finalize
+> `0x0803713c` — and only finalize writes `[entry+0x24]`. The real wall is this multi-gate card
+> *registration*, not the devcreate leaf. **Next step:** with devcreate forced to succeed, trace
+> which later gate (`0x08020a7c` / `0x0803713c`) fails, since that is the one doing the card I/O
+> the model must satisfy.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb
