@@ -3026,6 +3026,58 @@ image load is on the **eMMC path**, about to read the mounted `dumps/emmc.img` �
 > the GPT and loads `tz`; the next wall is the SBL1→TZ handoff (A7 cannot run the 64-bit QSEE),
 > bypassed to jump to the 32-bit abl at `0x8f600000` → lk2nd.
 
+### Image-load traced to an unpopulated boot-device config `0x805f720` (2026-12-30)
+
+~research #sbl1 #emmc #boot-device
+
+Full dynamic trace (gdb on the QEMU gdbstub) of the `boot_elf_loader.c:1041` failure, from
+the enumerator down to the leaf. Each step confirmed against instructions and live registers.
+
+1. **Enumerator gate.** `open(tz)` → hotplug probe → bus enumerator `0x08037928` walks the
+   5-entry hotplug table (`0x0806e408`, stride `0x38`, count `0x0805f718`=5) and only accepts an
+   entry whose device handle **`[entry+0x24]` is nonzero**. A write-watchpoint on
+   `[entry0+0x24]`/`[entry1+0x24]` over a whole boot **never fires** — the handle is never
+   written, so the enumerator finds nothing and the finder `0x080378b0` returns a null handle.
+2. **Where `[+0x24]` comes from.** It is written only on the poll's success path
+   (`0x08037f68` → `0x08037ff4` → finalize `0x0803713c`), reached only if the bus probe
+   (dispatcher `0x08020a98` → bus vtable[0]) succeeds.
+3. **State-0 init is fine.** `0x08038030` sets each entry's bus object `[entry+0x1c]` to a valid
+   object (magic `[+0x14]==0xd00cafe` confirmed) and advances entries 0/1 (the SDCC buses,
+   type=2 subtype=1) to state 2. The poll then runs and **card-detect `0x08020a60` returns 1 for
+   entry0** (card present) — the SDC model answers correctly.
+4. **The probe fails.** entry0's bus vtable[0] is `0x08020e70` (`fs_blockdev_sd.c`). It reads a
+   16-bit id from `[[bus+0x10]]` and calls **devcreate `0x080493b0(id=0)`, which returns 0**, so
+   the probe returns -1 (confirmed at `0x08020ea6`: `devcreate returned 0`), the poll takes its
+   fail path `0x08037ffc` (which clears `[entry+0x20]`), and no device is registered.
+5. **Root: the boot-device config `0x805f720` is empty.** devcreate routes on this config:
+   `0x080498b0(id)` returns 1 (take the success path `0x0804943c` → `0x080494f0`) **only if
+   `config.id==id` and `config.type∈{2,6}`** (`[0x805f720]`=id16, `[+4]`=type). The config is
+   **statically zero** and, at full speed, never populated — so `0x080498b0` returns 0, devcreate
+   takes the other path and returns 0.
+6. **The config writer never produces it.** `0x805f720` is written only by `0x08047d28`, from a
+   device descriptor (`[+0]`=id16, `[+2]`=type must be ∈{1,2,5,6}, `[+4]`=hw halfword). At boot
+   SBL1 logs **`boot_config_data_table_init, Delta - (0 Bytes)`** — the Configuration Data Table
+   it reads is empty, so the boot-device descriptor is never built and the config stays zero.
+
+> [!caution] The real wall is the empty boot-device configuration, not the SDC model.
+> The eMMC controller + card model work (card-detect returns 1; the PBL does a full
+> CMD0..6 init and GPT reads). What is missing is the **boot-device config** at `0x805f720`
+> `{id, type∈{2,6}}` that SBL1's `fs_blockdev_sd` enumeration consults. It is normally
+> produced from a device/config descriptor consumed by `0x08047d28`; `boot_config_data_table_init`
+> yields 0 bytes here. **Next step:** find where SBL1 expects the boot-device descriptor to come
+> from (the PBL→SBL1 handoff shared-data block, a config/CDT partition, or an SDCC-config struct),
+> and provide it so `config{id=0,type∈{2,6}}` is set before Image Load. Then devcreate's success
+> path registers the device, `[entry+0x24]` is written, the enumerator finds it, and `open(tz)`
+> succeeds.
+
+> [!note] A wall-clock-timer red herring (2026-12-30)
+> Under gdb, breakpoint stalls let the `0x0b021000` virtual-clock timer (`qemu/sbl_timer.h`,
+> `qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)`) jump, which made some `0x080494f0` calls appear to
+> succeed. This looked like a delay race, but at full speed the boot fails **deterministically**
+> (3/3 runs), `-icount shift=auto|2` does not change it, and forcing the timer to advance in large
+> per-read steps does not either. The gdb "successes" were unrelated `0x080494f0` calls; the
+> failure is the empty config above, not timer pacing.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb
