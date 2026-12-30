@@ -3154,6 +3154,24 @@ Top-down trace of the open (done, deterministic timer):
 > which later gate (`0x08020a7c` / `0x0803713c`) fails, since that is the one doing the card I/O
 > the model must satisfy.
 
+> [!caution] The real wall is the finalize `0x0803713c` — a multi-step device registration (2026-12-30)
+> With the probe forced to succeed (patch `0x08049522` so `0x080494f0` returns its handle), the poll
+> now passes the probe (`0x08020a98`→0) and `0x08020a7c`→1, **reaches finalize `0x0803713c`, which
+> returns nonzero → the poll still takes its FAIL path** (`0x08037ffa cbz r0` wants 0). So `0x0803713c`
+> is the gate that actually blocks registration. It: re-runs card-detect and writes `[entry+0x24]`
+> (=1 when the card is present — this is the handle field the enumerator needs), then registers the
+> device (`0x080369d0` → `[0x080632b8]`, -1 if that is 0), re-scans (`0x08020a98`), and **parses the
+> card's partition table** (`0x08036bb4`, then `0x08038080`/`0x080381a4`/`0x080381f0`). One of these
+> returns an error, so finalize returns nonzero.
+>
+> **Assessment.** The image-load wall is not a single missing register but SBL1's whole `fs_blockdev`
+> eMMC device-registration state machine: probe/devcreate (gate 1, fails naturally), `0x08020a7c`
+> (gate 2, passes), finalize `0x0803713c` (gate 3, fails — device register + partition parse). Each
+> gate does real card I/O our model must satisfy the way SBL1's framework expects (not just the way
+> the PBL's simpler path did). **Next step:** trace `0x0803713c`'s sub-calls (`0x080369d0` register,
+> `0x08036bb4` partition parse) to see which returns the error and what card I/O it issues — but note
+> this is a multi-gate bring-up, so expect several more model gaps before `open(tz)` returns a handle.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb
