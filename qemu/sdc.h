@@ -264,9 +264,9 @@ static void sdc_card_command(Sdc *s, uint32_t cmd, uint32_t arg, uint32_t data_l
     case 6:  /* SWITCH (eMMC) */
         s->resp[0] = r1; s->resp_n = 1; busy = true;
         break;
-    case 7:  /* SELECT_CARD */
-        s->cstate = CARD_ST_TRAN;
-        s->resp[0] = r1; s->resp_n = 1;
+    case 7:  /* SELECT/DESELECT_CARD: RCA match selects (->TRAN), else deselects (->STBY) */
+        s->cstate = ((arg >> 16) == s->rca && s->rca) ? CARD_ST_TRAN : CARD_ST_STDBY;
+        s->resp[0] = s->cstate | READY_FOR_DATA; s->resp_n = 1;
         break;
     case 8:  /* SEND_EXT_CSD */
         s->resp[0] = r1; s->resp_n = 1;
@@ -279,6 +279,9 @@ static void sdc_card_command(Sdc *s, uint32_t cmd, uint32_t arg, uint32_t data_l
         break;
     case 9:  /* SEND_CSD */
         memcpy(s->resp, emmc_csd, sizeof(emmc_csd)); s->resp_n = 4;
+        break;
+    case 10: /* SEND_CID */
+        memcpy(s->resp, emmc_cid, sizeof(emmc_cid)); s->resp_n = 4;
         break;
     case 12: /* STOP_TRANSMISSION */
     case 13: /* SEND_STATUS */
