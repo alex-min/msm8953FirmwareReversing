@@ -2913,6 +2913,10 @@ HLOS path and the USB enumeration is never entered. Full USB (chipidea device co
 PHY at `0x07000000`, or the ported `harness/pbl/dwc3.py` model) is only needed if lk2nd's own
 fastboot is later in scope.
 
+> [!warning] Superseded (2026-12-30): the `0x08027350 -> ret 0` stub was removed — it also gated the
+> image loader, where ret 0 forces the `sbl1_sahara.c:811` error. Replaced by two site overrides
+> (`PBL_NO_HLOS_STUB`). See "USB PHY PLL lock + the charger-stub conflict" below.
+
 **clock_init cleared; SBL1 reaches Image Load.** On the HLOS path SBL1 ran `clock_init`, which
 programs a clock tree and then self-verifies every clock is locked/running (`0x0800d8c0`, result
 checked at `0x08046c8c`); on failure it logged **`Error 1000052 at sbl1_hw.c:861`** and parked at
@@ -2958,6 +2962,51 @@ and boots SBL1's ELF segments straight out of the image (`PBL_SDC_TRACE=1`).
 > `tz` from eMMC, the next wall is the SBL1→TZ handoff (A7 cannot run the 64-bit QSEE), bypassed to
 > jump to the 32-bit abl at `0x8f600000`, which chainloads lk2nd. (goal: SBL1 → load tz + aboot from
 > eMMC → jump to stock abl → lk2nd.)
+
+> [!warning] Corrected (2026-12-30): the "falls to Sahara" diagnosis was wrong — **our own
+> charger stub** forced it. See the next section; SBL1 is now on the eMMC path.
+
+### USB PHY PLL lock + the charger-stub conflict: SBL1 now loads images from eMMC (2026-12-30)
+
+Two fixes moved SBL1 off the Sahara dead-end and onto the real eMMC image.
+
+**QUSB2 HS PHY PLL lock.** SBL1's `hs_phy_nondrive` writes the PHY tune sequence at the QUSB2 PHY
+(`phy@79000`, base `0x00079000`) then polls `QUSB2PHY_PLL_STATUS` (+0x38) for `PLL_LOCKED` = BIT(5)
+= `0x20` (confirmed in `../linux/drivers/phy/qualcomm/phy-qcom-qusb2.c`). Zero-backed MMIO never set
+it → ~20k-iteration poll and "usb: PLL lock failed". Modelled by a `stub_or` entry
+(`0x00079038 |= 0x20`), the same idealised-lock idea as the GCC PLLs. (`PBL_USB_TRACE=1` logs the
+`0x07000000`/`0x00079000` USB ranges.)
+
+**The charger predicate conflict (the real Image-Load blocker).** The image loader does reach the
+eMMC path — the "Sahara" error was a red herring caused by our own `PBL_NO_USB_STUB`. SBL1's charger
+predicate `0x08027350` returns 1 iff the boot reason `0x0802407c` (= `**(0x806a484+0x2c)`) ∈
+{2,4,5,8}. It gates two sites with **opposite** needs:
+> - **Image load** `0x08021ba2` (for images whose `desc[+0xc]==1`, e.g. QSEE/tz): `beq 0x8021c4e` →
+>   a **zero** return jumps to the error reporter `0x08047b6c` = `sbl1_sahara.c:811` (the file name
+>   misled the earlier note; it is the shared report stub, reached from `boot_config.c`, not a USB
+>   transfer).
+> - **Boot-mode** `0x08022db6`: `cbz r0` → a **nonzero** return takes the charger/dload branch
+>   (`blx r0; b .`, a hang); zero takes HLOS.
+
+A single return cannot satisfy both, so the old `0x08027350 → ret 0` stub (chosen for HLOS) is what
+forced the image-load error. Replaced by two in-place site overrides gated by `PBL_NO_HLOS_STUB`:
+`0x08021ba6` `beq err → nop` (image load always proceeds) and `0x08022dba` `cbz → b` (boot-mode
+always HLOS). The predicate and charger detection are left untouched.
+
+**Result:** SBL1 now advances `sbl1_sahara.c:811` → `boot_elf_loader.c:1041`. It enters the real
+eMMC driver — `boot_elf_loader.c` (`0x080223a8`) → `boot_flash_dev_sdcc.c` open (`0x0802e048`) →
+`boot_sdcc_hotplug.c` (`0x08035288`, which calls the SDCC init `0x08023630` → `0x08037f54`). So the
+image load is on the **eMMC path**, about to read the mounted `dumps/emmc.img` — not Sahara.
+
+> [!caution] New wall = the SDCC controller bring-up `0x08037f54` bails before any SD command
+> `open(id=0x1b)` resolves the partition (id→slot table `0x0804ef64[0x1b]=12`, valid) and calls the
+> hotplug init `0x08023630(1,0)` → `0x08037f54`, but returns a null handle with **no SDC I/O**
+> (`boot_elf_loader.c:1041`, code `0x1000001`). SBL1's SDCC init polls controller clock/power/status
+> the existing `qemu/sdc.h` card model (built for the PBL's simpler command path) does not satisfy,
+> so it gives up before CMD0. **Next step:** trace `0x08037f54`'s MMIO against the SDCC1 block
+> (`0x07824000`) and the SDCC clock branches, and extend the SDC model to carry SBL1's bring-up to
+> the first `READ_*`. Once it reads the GPT and loads `tz`, the next wall is the SBL1→TZ handoff
+> (A7 cannot run the 64-bit QSEE), bypassed to jump to the 32-bit abl at `0x8f600000` → lk2nd.
 
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 

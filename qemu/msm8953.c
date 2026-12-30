@@ -94,6 +94,7 @@ static const struct { hwaddr addr; uint32_t mask; } stub_or[] = {
     { 0x0b12102c, 0x00000004 },  /* timer 0x0b121000: poll +0x2c bit2 set */
     { 0x000e1140, 0x02000000 },  /* crypto/PRNG status: bit25 ready */
     { 0x000e1004, 0x00000001 },  /* 0xe1000 mailbox: bit0 RX-ready */
+    { 0x00079038, 0x00000020 },  /* QUSB2 PHY PLL_STATUS: PLL_LOCKED (bit5) */
 };
 
 /* AND-mask forced clear on read: a self-clearing "start/busy" bit. */
@@ -114,6 +115,12 @@ static uint64_t msm8953_mmio_read(void *opaque, hwaddr off, unsigned size)
     Msm8953Mmio *s = opaque;
     uint32_t a = (uint32_t)off;
     uint32_t v = mmio_raw(s, a);
+
+    if (getenv("PBL_USB_TRACE") &&
+        ((a >= 0x07000000 && a < 0x07200000) ||
+         (a >= 0x00079000 && a < 0x0007a000))) {
+        fprintf(stderr, "[USB] rd 0x%08x -> 0x%08x\n", a, v);
+    }
 
     for (size_t i = 0; i < ARRAY_SIZE(stub_or); i++) {
         if (stub_or[i].addr == off) {
@@ -158,6 +165,12 @@ static void msm8953_mmio_write(void *opaque, hwaddr off, uint64_t val,
                                unsigned size)
 {
     Msm8953Mmio *s = opaque;
+    uint32_t wa = (uint32_t)off;
+    if (getenv("PBL_USB_TRACE") &&
+        ((wa >= 0x07000000 && wa < 0x07200000) ||
+         (wa >= 0x00079000 && wa < 0x0007a000))) {
+        fprintf(stderr, "[USB] wr 0x%08x <- 0x%08x\n", wa, (uint32_t)val);
+    }
     g_hash_table_insert(s->store, GUINT_TO_POINTER((uint32_t)off),
                         GUINT_TO_POINTER((uint32_t)val));
 }
@@ -213,7 +226,18 @@ typedef struct { hwaddr va; uint8_t orig[4]; uint8_t patch[4]; const char *off_e
 static const ArenaStub arena_stubs[] = {
     { 0x080467a0, {0x30,0xb5,0xa1,0xb0}, {0x00,0x20,0x70,0x47}, NULL },
     { 0x08021f58, {0x04,0x48,0x00,0x68}, {0x01,0x20,0x70,0x47}, NULL },
-    { 0x08027350, {0x10,0xb5,0x00,0x24}, {0x00,0x20,0x70,0x47}, "PBL_NO_USB_STUB" },
+    /* Force the HLOS (OS) boot path, not the charger/dload USB path. SBL1's
+     * charger predicate 0x08027350 (boot reason in {2,4,5,8}) gates two sites
+     * with OPPOSITE needs: the image loader (0x08021ba2, for images with
+     * desc[+0xc]==1 such as QSEE/tz) errors at sbl1_sahara.c:811 unless it is
+     * nonzero, while the final boot-mode branch (0x08022db6) hangs in the
+     * charger path unless it is zero. A single return value cannot satisfy
+     * both, so each decision is overridden in place instead of faking the
+     * predicate: the image-load check is made to always proceed and the
+     * boot-mode branch to always take HLOS. (Charger-no-battery boot; we have
+     * no battery UI and want to reach aboot.) */
+    { 0x08021ba6, {0x00,0x28,0x51,0xd0}, {0x00,0x28,0x00,0xbf}, "PBL_NO_HLOS_STUB" },  /* beq err -> nop */
+    { 0x08022dba, {0x18,0xb1,0x13,0x48}, {0x03,0xe0,0x13,0x48}, "PBL_NO_HLOS_STUB" },  /* cbz -> b HLOS */
     { 0x08046c8c, {0x01,0x28,0x07,0xd0}, {0x01,0x28,0x07,0xe0}, "PBL_NO_CLKVERIFY_STUB" },
 };
 static QEMUTimer *arena_patch_timer;
