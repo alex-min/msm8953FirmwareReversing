@@ -3196,6 +3196,26 @@ Top-down trace of the open (done, deterministic timer):
 > `0x8f600000` → lk2nd (fastest, since the SBL1→TZ 64-bit handoff must be bypassed anyway). The
 > gate-1 patch above is kept here as a verified building block, not committed to the machine.
 
+> [!caution] Higher-level bypass probed: SBL1→aboot direct jump faults early (2026-12-30)
+> Tested route (b) empirically. `emmc_appsboot.mbn` is a 32-bit ELF, one LOAD segment
+> va=`0x8f600000` (entry there), filesz `0xa059c`, memsz `0xd75d0`. Its LOAD bytes were extracted
+> (`dumps/aboot_seg.bin`, gitignored) and placed in DDR with a second QEMU `-device loader,
+> file=…,addr=0x8f600000`; DDR is real 256 MiB RAM (`DDR_BASE 0x80000000`), so `0x8f600000` is
+> valid executable memory and `x/6xw` shows aboot's ARM vector table there
+> (`0xea000006` = `b 0x8f600020`, then undef/swi/abort/irq/fiq vectors — a normal lk image).
+> At the Image-Load site `0x080229c0`, gdb redirected `pc→0x8f600000` in **ARM SVC** mode
+> (cleared CPSR T-bit; `cpsr 0x600000f3`→`0x600000d3`, mode 0x13). Result: aboot does **not**
+> reach its own `0x8f600020`; `continue` ends in SBL1's `boot_error_handler.c:497 Error code 3`.
+> So a bare SBL1→aboot jump is not enough — lk's reset code faults before its first branch
+> completes, because the entry environment it expects (normally established by TZ: CPU
+> security/exception state, boot-arg/shared-memory handoff, MMU/cache baseline) is absent.
+>
+> **Net.** Neither route is a quick win. (a) card-model overhaul must satisfy a cascade of SDCC
+> bus-driver vtable methods; (b) aboot bypass must reconstruct aboot's TZ-provided entry
+> environment. The aboot entry-state contract (what lk's reset reads/assumes) is the next thing
+> to reverse for route (b); for route (a) it is bus-vtable+0x28 (`0x080209bc`'s target) and the
+> methods behind it.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb
