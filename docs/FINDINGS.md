@@ -3216,6 +3216,39 @@ Top-down trace of the open (done, deterministic timer):
 > to reverse for route (b); for route (a) it is bus-vtable+0x28 (`0x080209bc`'s target) and the
 > methods behind it.
 
+> [!warning] Resolved: the enumeration was card-init SDC-model gaps, not an unwinnable gate maze (2026-12-30)
+> The "per-gate patching does not converge" framing above is **superseded**. The gates all fail
+> for one reason: SBL1's card-init `0x08049a74` never completes, so no eMMC device registers. The
+> card-init is a 5-step sequence (`0x08049a44` CMD6 bus-width switch, `0x08049edc` deselect,
+> `0x08048eda` CSD/standby, `0x08048e2c` CID, `0x08048184` re-select + EXT_CSD); each step bails
+> the moment an SDC command behaves wrongly. Four faithful `qemu/sdc.h` fixes (all committed, PBL
+> path unaffected) made all five steps pass and the device register:
+> 1. **MCI_CPSM_ENABLE gate.** `0x08047f7c` writes a trailing zero-descriptor (`cmdreg=0`,
+>    bit10 clear) to the CMD register after every real command; the model issued a command on any
+>    CMD-register write, so that ran as a bogus GO_IDLE and knocked the card out of TRAN. Now only
+>    writes with bit10 (0x400) set issue a command. Every real command (PBL and SBL1) sets bit10.
+> 2. **CMD7 select/deselect by RCA.** CMD7 always set TRAN; the card-init's deselect (CMD7 arg=0,
+>    RCA mismatch) must move the card to STBY. Now TRAN only when arg's RCA matches the card RCA,
+>    else STBY; response reflects the new state.
+> 3. **CMD10 (SEND_CID)** was unhandled (fell to command-timeout). Added, returns CID as R2.
+> 4. **FIFO at 0x80.** SBL1's PIO reader `0x08049c2c` reads data words from the PL180 MCIFIFO at
+>    `base+0x80` (polling STATUS bit21 = RX-FIFO-half-full, which already matched); the model only
+>    served the FIFO at 0x400 (the PBL's window), so the EXT_CSD read got garbage. Now served at
+>    both 0x80-0xbc and 0x400.
+> SBL1's eMMC now enumerates and reads end-to-end. The Image-Load `boot_elf_loader.c:1041` error is
+> gone. The devcreate "two-call" and the `0x80494f0` handle-return patch were a **dead end** — the
+> poll's probe wants devcreate to return 0 (the first-call behaviour), and the real wall was always
+> the card-init, not the gate logic. Do not pursue the handle-return patch.
+>
+> **New wall (next task): CDT.** With eMMC working, `boot_config_data_table_init` now actually reads
+> the config-data table from eMMC (it previously saw no device and returned "(0 Bytes)"). It fails:
+> `Error: CDT is not programmed` / `Error code 71 at boot_config_emmc.c:157`, then the boot hangs at
+> the error `b .` loop `0x002244dc`. The failing read is in boot_config_emmc, caller context around
+> `0x0802dce0`-`0x0802dd5e` (the error handler is invoked from `0x0802dd4e`). The synthesized GPT
+> disk (`qemu/sdc.h`, one xbl partition) has no programmed CDT; the next step is to understand what
+> boot_config reads (partition/LBA and the CDT magic/validation) and either synthesize a minimal
+> valid CDT or make the read return "absent" the way it tolerated before.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb
