@@ -3105,6 +3105,34 @@ the enumerator down to the leaf. Each step confirmed against instructions and li
 > meant to retry, or whether `config.type` should not be 6 (routing devcreate to its normal,
 > first-call-returns-handle path instead of `0x080494f0`).
 
+### Image-load error site and boot-flash init pinned down (2026-12-30)
+
+~research #sbl1 #emmc #boot-device
+
+Pinned the exact `boot_elf_loader.c:1041` site and ruled out several hypotheses, using the
+now-deterministic timer so traces match full speed.
+
+- **Error site `0x080229c0` (line 1041, code `0x1000001`).** The tz-load function caches the
+  device handle at `[0x805ed28+0xc]`: if already set it reuses it, else it opens partition id
+  `0x1b` (tz) via `blx vtable[0]` of the flash-dev container (`0x0802e048`) and caches the result.
+  The error is `0x08022944 beq 0x080229c0` — **the open returned a null handle** (`[0x805ed28+0xc]`
+  stays 0). On success it reads the ELF header into the fixed DDR buffer `0x86738838` and continues.
+- **The boot reason is correct.** `boot_flash_init`'s work (`0x08023040`) gates the SDCC device
+  init (`0x08022f84`) on the boot reason (`0x0802407c` = `*[0x806a484+0x2c] → [ptr]`); it runs only
+  for reason ∈ {4,5,8}. Our reason is **5**, and the boot-context `ctx[4]=0x07824000` (SDCC1 base),
+  so the gate passes and the SDCC path runs — this is **not** the blocker.
+- **`boot_flash_init` only registers the driver, it does not init the card.** The device callback
+  `0x08023168` (the `blx r5` inside `0x08022f84`) just installs the driver vtable at `0x0806d704`
+  and marks a done-flag; it issues no card commands. So the card init is lazy, at the Image-Load
+  open, where devcreate's first call returns 0.
+- **Ruled out: forcing the two-call shortcut.** Pre-setting the card type `[dev+8]=6` at
+  `0x08049522` (so `0x080494f0` would take its handle-returning branch) did **not** get past Image
+  Load, so the "needs a second call" reading is insufficient on its own — either the handle `r5`
+  from `0x8049cd8` is itself 0 on this path, or the null handle originates above devcreate in
+  `0x0802e048`. **Next step:** trace `0x0802e048(0x1b)` top-down under the deterministic timer (it
+  is reached once, late, so arm its breakpoint only after Image Load starts) to find where inside
+  the open the handle becomes null, rather than guessing from the devcreate leaf.
+
 ### PMI8950 revid modelled; "usb:No PMI" traced to skipped SMBCHG init (2026-12-29)
 
 ~research #sbl1 #pmic #pmi8950 #usb
