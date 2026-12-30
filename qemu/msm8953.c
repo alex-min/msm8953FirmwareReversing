@@ -27,6 +27,7 @@
 #include "hw/loader.h"
 #include "exec/address-spaces.h"
 #include "sysemu/sysemu.h"
+#include "sysemu/reset.h"
 #include "target/arm/cpu.h"
 
 /* From harness/pbl/address_map.py. */
@@ -44,6 +45,8 @@
 
 #define DDR_BASE   0x80000000   /* main DRAM; TZ at 0x86500000, SBL1 uses ~0x867xxxxx */
 #define DDR_SIZE   0x10000000   /* 256 MiB is ample for the SBL1/TZ bring-up window */
+
+#define MONITOR_BASE 0x8e000000 /* secure-monitor vectors for PBL_ABL_BOOT (below abl) */
 
 #define MMIO_BASE  0x00000000   /* catch-all peripheral IO, below RAM/ROM */
 #define MMIO_SIZE  0x10000000
@@ -269,6 +272,89 @@ static void arena_patch_tick(void *opaque)
     timer_mod(arena_patch_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
 }
 
+/*
+ * abl (aboot / lk) direct-boot mode (PBL_ABL_BOOT=1, image via PBL_ABL,
+ * default dumps/emmc_appsboot.mbn).
+ *
+ * The real chain is PBL -> SBL1 -> TZ (QSEE) -> abl, but TZ is an AArch64 EL3
+ * image (loads at 0x86500000) and this machine's CPU is a 32-bit cortex-a7:
+ * it cannot execute TZ at all, so the SBL1->TZ handoff is a dead end here and
+ * reaching abl requires bypassing TZ. abl itself is a 32-bit ARM image
+ * (entry 0x8f600000) that runs fine on cortex-a7, so instead of booting through
+ * SBL1's image loader (which needs the unmodelled CE-BAM crypto) we load abl's
+ * ELF PT_LOAD segments straight into DDR and reset the CPU to its entry. lk's
+ * _start is self-contained (disables MMU, sets up per-mode stacks, clears BSS,
+ * calls main) and needs no TZ at entry; SMC calls to TZ come later and are
+ * handled as they surface. The cortex-a7 reset already leaves the CPU in ARM
+ * state, SVC mode, MMU off -- all lk expects -- so only the PC is overridden.
+ */
+static char abl_image_path[1024];
+
+static void abl_reset(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+    gchar *data = NULL;
+    gsize len = 0;
+    uint32_t entry, phoff;
+    uint16_t phentsize, phnum, i;
+
+    if (!g_file_get_contents(abl_image_path, &data, &len, NULL)) {
+        error_report("PBL_ABL_BOOT: cannot read abl image '%s'", abl_image_path);
+        exit(1);
+    }
+    if (len < 0x34 || memcmp(data, "\x7f" "ELF", 4) != 0 || data[4] != 1) {
+        error_report("PBL_ABL_BOOT: '%s' is not a 32-bit ELF", abl_image_path);
+        exit(1);
+    }
+
+    entry     = ldl_le_p(data + 0x18);
+    phoff     = ldl_le_p(data + 0x1c);
+    phentsize = lduw_le_p(data + 0x2a);
+    phnum     = lduw_le_p(data + 0x2c);
+
+    for (i = 0; i < phnum; i++) {
+        const char *ph = data + phoff + (size_t)i * phentsize;
+        uint32_t p_type   = ldl_le_p(ph + 0x00);
+        uint32_t p_offset = ldl_le_p(ph + 0x04);
+        uint32_t p_paddr  = ldl_le_p(ph + 0x0c);
+        uint32_t p_filesz = ldl_le_p(ph + 0x10);
+
+        if (p_type != 1 /* PT_LOAD */ || p_filesz == 0) {
+            continue;
+        }
+        if ((size_t)p_offset + p_filesz > len) {
+            error_report("PBL_ABL_BOOT: segment %u out of file bounds", i);
+            exit(1);
+        }
+        cpu_physical_memory_write(p_paddr, data + p_offset, p_filesz);
+    }
+    g_free(data);
+
+    /*
+     * abl runs in Secure state and makes SMC (scm_call) requests that TZ would
+     * service. With no TZ, an SMC traps to Monitor mode at MVBAR+0x08 and spins
+     * in the ROM. Install a minimal secure-monitor handler that returns success
+     * (r0=0) with zeroed results and returns to the caller (movs pc, lr), so
+     * boot-time scm_calls complete. Calls that need real data are handled as
+     * they surface. MVBAR points the monitor vector table at MONITOR_BASE; the
+     * SMC entry is at +0x08.
+     */
+    {
+        static const uint32_t mon_stub[] = {
+            0xe3a00000, /* +0x08  mov  r0, #0  */
+            0xe3a01000, /* +0x0c  mov  r1, #0  */
+            0xe3a02000, /* +0x10  mov  r2, #0  */
+            0xe3a03000, /* +0x14  mov  r3, #0  */
+            0xe1b0f00e, /* +0x18  movs pc, lr  */
+        };
+        cpu_physical_memory_write(MONITOR_BASE + 0x08, mon_stub,
+                                  sizeof(mon_stub));
+        cpu->env.cp15.mvbar = MONITOR_BASE;
+    }
+
+    cpu_set_pc(CPU(cpu), entry);
+}
+
 static void msm8953_init(MachineState *machine)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -393,14 +479,23 @@ static void msm8953_init(MachineState *machine)
     uart_create(sysmem);
     spmi_create(sysmem);
 
-    if (!getenv("PBL_NO_DDR_STUB")) {
+    if (getenv("PBL_ABL_BOOT")) {
+        /* Bypass PBL/SBL1/TZ: load abl into DDR and reset straight to it. */
+        const char *p = getenv("PBL_ABL");
+        if (!p) {
+            p = "dumps/emmc_appsboot.mbn";
+        }
+        g_strlcpy(abl_image_path, p, sizeof(abl_image_path));
+        qemu_register_reset(abl_reset, cpu);
+    } else if (!getenv("PBL_NO_DDR_STUB")) {
         arena_patch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, arena_patch_tick,
                                          NULL);
         timer_mod(arena_patch_timer,
                   qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
     }
 
-    /* The CPU resets to 0x0 (the ROM alias) and runs the real reset vector. */
+    /* The CPU resets to 0x0 (the ROM alias) and runs the real reset vector,
+     * unless PBL_ABL_BOOT redirects reset to the abl entry (abl_reset). */
 }
 
 static void msm8953_machine_init(MachineClass *mc)
