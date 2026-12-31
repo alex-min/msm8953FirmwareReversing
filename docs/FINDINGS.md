@@ -4239,6 +4239,15 @@ populate this registry; they are separate. The registry is built by `registry_in
 > `0x86614108+`, increment `[0x866140fc]`) or only look one up? If it adds, why does the add
 > not happen / not stick; if it looks up, find the real entry-adder and the DevCfg nodes it
 > should enumerate. The static template source is `0x865131a8`.
+>
+> Checked: `0x865773bc` is a **lookup** (get-by-key — `0x86577800(key)`, bounds-check index
+> `< 0xb`, return entry `[+0x20]`), not an adder; so `0x86540444`'s `0x865773bc(5)` reads,
+> it does not populate. A capstone scan for a count-writer (`str w,[x,#0xc]` near an
+> `adrp 0x86614000`) found none on the init path — the entry-adder uses another store
+> pattern. **Use the Ghidra `FWRE.gpr` project (xrefs to the `0x866140fc` count / the
+> `0x866140f0+index*0x78` entry slots) to find the adder** — linear capstone scans stop on
+> data and miss computed-offset stores. That adder, and the DevCfg-node enumeration that
+> feeds it, is the core of frontier 3.
 
 ## Harness scope and what "complete" means (2026-12-27)
 
