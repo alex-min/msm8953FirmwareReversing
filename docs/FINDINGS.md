@@ -4152,6 +4152,36 @@ the open question is whether QSEE's parser consumes it and produces this `0x558`
 does not reach AArch64 QSEE code) and read `x0` — is the config-setup handler called at
 all, and with what blob — then walk up the config parser from there.
 
+> [!warning] Correction (2026-12-31): dynamic gdb trace — the real QSEE park is
+> `0x86540530`, not the registry lookup; the config handler is never called.
+> Ran the `PBL_TZ_BOOT` path under the QEMU gdbstub (`-S -s`, `gdb-multiarch` in AArch64
+> mode — reliable for AArch64 QSEE code, unlike the AArch32 hw-breakpoints) and sampled the
+> stable PC from the HMP monitor. Findings that **supersede** the "registry park at
+> `0x86577820`" framing above:
+> - **`0x86577820` was a breakpoint artifact.** It is the lookup's loop body; a breakpoint
+>   there fires as execution *passes through*. Free-run PC never settles on it.
+> - **The config-registry handler `0x865403e0` is never reached** — a hw breakpoint on it
+>   never fires before the park. So the registry is never built (confirmed: `0x866140f0`
+>   reads all-zero at the park, count `+0xfc` = 0, not the earlier `0xea000078`).
+> - **Two real, sequential parks**, both rooted in QSEE's unparsed config/devcfg:
+>   1. **No `PBL_TZ_SKIPPARK`:** stable park at **`0x86577844`** — the registry-empty park
+>      (`b.eq` at `0x86577814` taken because count==0). The registry was never built.
+>   2. **With `PBL_TZ_SKIPPARK`:** the empty lookup returns 0, cold-init continues, and hits
+>      a **fatal error park at `0x86540530`** (`b .`). That is reached because
+>      **`0x8654026c` returns non-zero**, which happens because its first call
+>      **`0x8654088c` returns `-1`**, which is **`0x865bb890(name="/dev/icbcfg/boot",
+>      out)`** failing — a **DevCfg node lookup**. `0x865bb890` resolves the node path via
+>      `0x865baaf0` then fetches via `0x865bb74c`; one of those fails for `/dev/icbcfg/boot`.
+> - **Unified root:** QSEE's **DevCfg/config subsystem is not initialised** in the emulation.
+>   The config-section handler that builds the `0x866140f0` registry is never dispatched, and
+>   the `/dev/icbcfg/boot` node lookup fails — both are the same missing step. `devcfg.mbn`
+>   is loaded at `0x866e6000`, but QSEE is not consuming it: either it expects the DevCfg
+>   blob base registered somewhere (a pointer/handle QSEE normally gets from SBL1/SMEM), or
+>   at a different location/format. **Next:** find how QSEE locates the DevCfg blob — trace
+>   `0x865baaf0` (the node-path resolver) to the global it reads for the blob base, and check
+>   whether that base points at `0x866e6000`; if not, provision it. This is the true QSEE
+>   cold-init frontier (the registry and the handoff both sit behind it).
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is
