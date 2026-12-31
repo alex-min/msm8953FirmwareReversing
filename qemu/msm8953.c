@@ -132,8 +132,9 @@ static uint32_t msm8953_read32(Msm8953Mmio *s, uint32_t a)
         fprintf(stderr, "[USB] rd 0x%08x -> 0x%08x\n", a, v);
     }
     if (getenv("PBL_BAM_TRACE") && a >= 0x00700000 && a < 0x00740000) {
-        fprintf(stderr, "[BAM] rd 0x%08x -> 0x%08x  @pc=0x%08x\n", a, v,
-                ARM_CPU(first_cpu)->env.regs[15]);
+        fprintf(stderr, "[BAM] rd 0x%08x -> 0x%08x  @pc=0x%08x lr=0x%08x\n", a, v,
+                ARM_CPU(first_cpu)->env.regs[15],
+                ARM_CPU(first_cpu)->env.regs[14]);
     }
 
     for (size_t i = 0; i < ARRAY_SIZE(stub_or); i++) {

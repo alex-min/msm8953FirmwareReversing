@@ -3887,18 +3887,42 @@ SBL1's simple default capability path, not the per-EE table path) and
 pipe bring-up**: it resets/enables pipe 0 at `0x719000` and pipe 1 at `0x71a000` (pipe
 stride `0x1000`, pipe base `BAM+0x15000`), programs a **descriptor FIFO** at
 `P+0x81c = 0x8673bfc0` (DDR) of size `P+0x820 = 0x100`, rings `P+0x828`, and then
-**polls `P+0x800` (`0x00719800`) forever** waiting for a completion/event bit that
-never sets — because the BAM never executes the descriptor ring.
+**polls `P+0x800` (`0x00719800`) forever** waiting for the pipe read-pointer to reach
+its write-pointer — which never happens, because the BAM never executes the descriptor
+ring (see the full contract below).
+
+**The full pipe/DMA contract (decoded — the model spec).** Per pipe (pipe 0 at
+`BAM+0x15000 = 0x719000`, pipe 1 at `0x71a000`, stride `0x1000`):
+
+| reg | offset | role |
+|-----|--------|------|
+| `P_CTRL`        | `+0x000` | enable bits (pipe0 `0x22`, pipe1 `0x2a`; bit1 EN, bit5, bit3 dir) |
+| `P_RST`         | `+0x004` | pipe reset (1 then 0) |
+| `P_?cfg`        | `+0x018` | written `0xe1` |
+| **`P_SW_OFSTS`**| `+0x800` | **read-pointer**: HW's consumed-descriptor byte offset. Read 16-bit via `0x801feac` at `[dev+8]+0x13800+pipe*0x1000`. SBL1 waits for it to reach the write-pointer. |
+| **`P_DESC_WP`** | `+0x818` | **write-pointer**: SBL1 writes `n_desc*8` to kick (saw `8` = one descriptor) |
+| **`P_DESC_FIFO_ADDR`** | `+0x81c` | descriptor-FIFO base in DDR (pipe0 `0x8673bfc0`, pipe1 `0x8673c800`) |
+| `P_DESC_FIFO_SIZE` | `+0x820` | FIFO size (`0x100`) |
+| `P_?`           | `+0x828` | written `1` |
+
+The completion poll `0x0801f726` tests a cached IRQ word at `dev+0x60`, then calls the
+event reader `0x0801feac` which reads `P_SW_OFSTS`; it spins forever because the
+read-pointer never advances. BAM descriptors are the standard 8 bytes
+`{u32 buf_addr, u16 size, u16 flags}`. Pipe 0 is the CE **input** (data→engine), pipe 1
+the CE **output** (hash←engine).
 
 > [!note]
-> This is the real DMA frontier and the remaining work: when SBL1 kicks a pipe, a
-> faithful model must walk the descriptor FIFO at `P+0x81c`, read each descriptor's
-> DDR buffer, stream it into the CE SHA engine at `0x0073a000`, then set the `P+0x800`
-> completion bit. Forcing `P+0x800` alone is **not** acceptable — the hash would be
-> wrong and TZ verify would still fail; the data must actually flow through SHA. The
-> `BAM_REVISION`/`NUM_PIPES` seed is faithful (real read-only HW ID registers) and is
-> the opposite of a bypass: it lets the genuine pipe/descriptor code run. No regression
-> — `PBL_TZ_BOOT` still reaches the QSEE park `0x86577844`.
+> **Remaining work = the BAM DMA engine** (a new `qemu/bam.h`): on a write to `P_DESC_WP`,
+> walk the descriptors from `P_DESC_FIFO_ADDR` between read- and write-pointer, read each
+> buffer from DDR, stream the input-pipe bytes into the CE SHA model at `0x0073a000`, write
+> the output-pipe result back, then advance `P_SW_OFSTS` to the write-pointer and raise the
+> pipe's completion IRQ (the source of `dev+0x60`). Merely advancing `P_SW_OFSTS` is **not**
+> acceptable — the hash would be wrong and TZ verify would still fail; the data must flow
+> through SHA. Still to trace first: how SBL1 programs the CE at `0x0073a000` for BAM mode
+> (AUTH config, which pipe carries what). The `BAM_REVISION`/`NUM_PIPES` seed is faithful
+> (real read-only HW ID registers), the opposite of a bypass: it lets the genuine
+> pipe/descriptor code run. No regression — `PBL_TZ_BOOT` still reaches the QSEE park
+> `0x86577844`.
 
 ## Harness scope and what "complete" means (2026-12-27)
 
