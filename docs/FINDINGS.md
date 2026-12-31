@@ -2605,8 +2605,8 @@ runs in emulation.
 > overlays the dump at `0x000A0000` after the reset contract, so the real fuse words win.
 
 Why it needed work, and what the fix was. The seeded boot-config picked a **short**
-init path; the real fuses (`0xa6010 = 0x02c2f803`, `0xa601c = 0x30001000` with bit3
-**clear**, boot-mode `0xa602c = 0xe1`) select the device's **full** hardware init, which
+init path; the real fuses (`0xa6010`; `0xa601c` bit3 **clear**; boot-mode selector
+`0xa602c`) select the device's **full** hardware init, which
 brings up a sequence of NoC/CPU bus clocks the simplified path skipped and that the
 harness did not model — so a `wait_for_bit` / `0x11643c` poll timed out and `pbl_hw_init.c`
 logged the fatal `code=0x106 arg=0x78100`. Wholesale-loading the dump therefore crashed
@@ -3752,6 +3752,80 @@ Because QSEE now parks *before* `0x86544b94`, the `PBL_TZ_ABL` handoff no longer
 it was always a bridge, to be removed once the real TZ completes init and boots abl
 itself (saving a valid secure re-entry context), after which abl's yielding SMCs return
 cleanly and work can move on to USB/fastboot.
+
+## Authentic PBL→SBL1 boot on the a53, and the SBL1 clock-path halt (2026-12-31)
+
+~research #sbl1 #pbl #qemu
+
+To set up TZ's state authentically (instead of hand-synthesising SMEM/config, see
+[[Progress: SMEM provisioning unblocks the cascade, stage by stage]]), the real
+boot chain now runs in QEMU: **PBL (BootROM) → SBL1**, both AArch32, on the single
+cortex-a53 machine.
+
+### Running AArch32 firmware on the a53 (eret trampoline)
+
+The a53 resets into **AArch64 EL3**, and its EL3 is **AArch64-only** — the AArch32
+PBL/SBL1 cannot run at EL3. A reset-time env-poke to drop to AArch32 lands in an
+illegal mode (observed pc=0x200, invalid CPSR). The fix is a real `eret`:
+`install_a32_secure_trampoline` writes an 8-word AArch64 EL3 stub (at 0x08004000)
+that sets `SCR_EL3` (NS=0 secure, RW=0 AArch32 lower EL), `ELR_EL3`=entry,
+`SPSR_EL3`=0x1d3 (AArch32 SVC), and `eret`s. QEMU logs
+`Exception return from AArch64 EL3 to AArch32 EL1 PC <entry>` and SBL1's per-mode
+stack setup runs. The CPU runs SBL1 at **secure EL1 AArch32** (not EL3). gdb's
+`$pc` over the aarch64 gdbstub is a stale/garbage view once in AArch32 — read
+`$r15`, or trace with `-d in_asm`.
+
+### Real QFPROM fuses pick the boot path
+
+The BootROM is back as `dumps/msm8953.bootrom.bin` (git-blob-sha1
+`b323768a…`, from Zenofex/SoC-BootROMs `qualcomm/msm/msm8953.bootrom.bin`,
+gitignored). Loading the real fuses matters: at **ROM 0x1001a0** the PBL reads
+QFPROM **0xa602c** and tests **bit5** — set → stay on the ROM path (`bx 0x105910`),
+clear → `ldr pc,[0x100334]` = **jump to 0x210000** (unmapped → NOP-walk through
+zero memory, the "4.4M-instruction linear climb"). On this device bit5 is set, so
+the real fuses keep the PBL on the ROM path; a zero-filled QFPROM region cleared it
+and sent the PBL off the rails. `msm8953_ram_file` now preloads `dumps/qfprom.bin`
+(env `PBL_QFPROM`; values stay local, never in notes). With it the PBL authenticates
+SBL1 and hands off the genuine entry state (verified: PBL loads SBL1, `eret`-free
+in-EL1 branch to SBL1 entry 0x08008010).
+
+### The wall: SBL1 halts at 0x2244dc without setting up state
+
+SBL1 runs ~107–139k instructions (cache setup, an init table, the clock tree) and
+parks at **`0x002244dc: b .`** — an SRAM-resident handoff/halt stub (the 0x224000
+region is a PT_LOAD segment). The stub at `0x2244bc` calls back into SBL1
+(`0x224464` veneer → `0x08024184` → `0x8041d2c`) with r0=1/0, clears GCC
+`0x01814000` bits (`0x3e400000|0xc0000000`), zeroes SRAM `0x004ab000`, and halts.
+
+> [!caution]
+> After the halt, **`0x86500000` (TZ), `0x86540000` (QSEE), `0x863000c0` (SMEM) and
+> DDR `0x80000000` are all zero** (verified via `xp` on the QEMU monitor). SBL1 did
+> **not** load TZ or build SMEM — this is an early exit, not the full SBL1 boot. So
+> the authentic path does not yet set up the state TZ needs.
+
+**Why it diverges (traced):** the authentic and direct (`PBL_SBL1_BOOT`) paths run
+*identically* for 989 instructions, then diverge at **`0x0800d544`** — a clock
+bring-up routine (`0x0800d044`) that reads a clock's CMD/mode register and tests
+**bit 0x100000**. On the authentic path the PBL has already configured the PLLs, so
+`gpll0` (`0x01821000`, an alpha-PLL in `gcc_pll[]`) reads back with bit20 set and
+SBL1 takes the "already configured" branch (r0=1 at `0x0800d546`); the direct path
+(clocks zero) takes the "configure" branch, prints `SBL1, Start`, and dies later at
+`sbl1_mc.c:355` (DDR). Both ultimately reach the `0x2244dc` handoff stub via the
+boot-mode dispatch at `0x08022da0` (charger predicate `0x08027350` → `0x08022dc4` →
+`0x080082ce` → `bx 0x2244bc`).
+
+> [!warning]
+> A first guess — that SBL1 times out polling the PLL STATUS register (`PLL+0x24`,
+> bits 0x20000/0x40000000) because the clock model only sets lock bits on the mode
+> register — was tested (model `gcc_pll[i]+0x24` as locked) and **had no effect**
+> (identical instruction count, same halt), so it was reverted. The halt is reached
+> through the boot-mode dispatch regardless of the clock-poll outcome; the real
+> trigger of the early exit is still open. Next: decompile `0x8041d2c` (what the
+> handoff stub actually does) and the dispatch at `0x08022da0` (why it routes to the
+> halt stub rather than image load), and check whether SBL1 at secure-EL1 (vs the
+> real EL3) mis-reads a secure/boot-config register early.
+
+Status lives here and in [[Next steps]]; the code is on branch `qemu-system`.
 
 ## Harness scope and what "complete" means (2026-12-27)
 
