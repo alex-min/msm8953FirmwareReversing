@@ -4004,6 +4004,33 @@ are no real voltage rails — and each individually toggleable):
     that, on `PC==0x804b71e`, logs `r4`, `[r4+0x10]`, `[r4+0x20]`, `[sp+0x60]` via
     `cpu_physical_memory_read` — the only reliable way to read the live state.
 
+> [!warning] Superseded — the `12 vs 5` count-mismatch theory above is WRONG (stale data).
+> The `12`/`5` values came from a `cpu.log` captured **before** the `dumps/emmc.img`
+> rebuild; the register extraction from that 128M-line log was also misaligned. The
+> reliable way to read live AArch32 state was found: a temporary **arena-patch spin stub**
+> (an `arena_stubs[]` entry patching the target to Thumb `b .` = `fe e7`; it applies
+> post-SHA like the other stubs, so it does not break auth) lets the QEMU monitor read
+> `info registers` (AArch32 shows `R00..R15`) and `xp` memory while SBL1 is halted there.
+> Live results with the **current** image:
+> - At the count check `0x804b71e` (its **first** hit is keymaster — TZ validates via the
+>   BAM hash driver, not this parser): `[sp+0x60]=7`, `[r4+0x20]=7` — **equal, the check
+>   PASSES**. `[r4+0x10]=0x8672c868` points at keymaster's real DER cert (`30 82 04 a7…`),
+>   len `0x1800` = keymaster's `cert_size`. So the parser reads keymaster's own metadata
+>   correctly (7 = keymaster's `e_phnum`), not TZ's.
+> - At the parser's common exit `0x804b8ce` (`mov r0,ip`), first hit is keymaster with
+>   **`ip=0` — the hash+cert parser `0x804b5c4` RETURNS SUCCESS for keymaster.**
+>
+> So keymaster's hash+cert validates fine. The real halt is **after** the parser returns,
+> in the loader's segment-loading step (consistent with the SDC trace: keymaster header +
+> hash seg read, then halt **before** any keymaster `PT_LOAD` read). At the park the regs
+> are `R06=0x3700000d`, `R10=0x01000001` (two error-shaped values; the `0x37` class is
+> computed, not a literal — none of the three literal `movs r0,#0xd` sites `0x8049098` /
+> `0x8049c6a` / `0x804a1de` fire, confirmed by spin stubs). **Next:** trace the loader
+> `0x804b168` past its call to the parser to the segment-load loop; to isolate keymaster
+> (not the first-through image) a spin stub needs an **nth-hit / conditional** form (the
+> current `arena_stubs` patch is unconditional, so a spin at a shared site catches the
+> first image through it).
+
 Progress is verified past TZ load to ~175k SBL1 instructions. SMEM itself is still not
 built (cf. [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]); the CPR
 SMEM read was stubbed over rather than provisioned, so SMEM remains a later sub-project.
