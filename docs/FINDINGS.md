@@ -3961,12 +3961,20 @@ are no real voltage rails — and each individually toggleable):
   config table unpopulated. Top-level `cpr_init` (`0x08045fe4`) stubbed (`PBL_NO_CPR_STUB`).
 - **Error `0x3700000d` at `boot_config.c:227`** — current frontier. After TZ, SBL1 loads
   the next image and the loader `0x804b168` (via wrapper `0x08026580`) returns **13**
-  (`R0=0xd`, confirmed by `-d cpu` dump at `0x08021c02`). It fails at the image-**open**
-  /parse stage — **before** any BAM hashing (the hash-op count stays at 63, TZ only) — so
-  this is an image/partition delivery issue, not a verify failure. Next: identify which
-  image (RPM/devcfg follow QSEE) and why its open returns 13 (partition GUID in
-  `build_emmc.py`, or an ELF/header check). `R07=0x0806c120` (the loader's 4th arg) is the
-  same as the TZ load, so it is the same loader path on a different descriptor.
+  (`R0=0xd`, confirmed by `-d cpu`). The value is produced in the **hash+cert segment
+  parser `0x0804b5c4`** at the segment-**count check** `0x0804b720`→`0x0804b74a` (SBL1
+  `sbl1_auth.c`-style lines `0x666`=1638 / `0x671`=1649, recorded into the image ctx by
+  `0x0804c008`): it compares an expected count `[sp+0x60]` against a hash-segment field
+  `r3`. Register trace in the crash window gives **expected `= 0xc` (12)** vs **got `r3 = 5`**.
+  It fails here **before** any BAM hashing (hash-op count stays 63 = TZ only).
+  - `got = 5` matches an **ELF32** image with **5 `PT_LOAD`** segments: `keymaster64.mbn`
+    has exactly 5 (`rpm.mbn` has 2; `tz.mbn`/`devcfg.mbn` are ELF64). So the post-TZ image
+    being parsed has 5 hashable segments but SBL1 expected 12 — a hash-table-entry-count vs
+    segment-count disagreement. Open question: what fills the expected `12` (parse of the
+    hash segment's own header in `0x0804b5c4`), and whether this is a genuine image or a
+    partition/GUID mis-map in `build_emmc.py` (its devcfg/keymaster GUIDs are a "working
+    guess"). Next diagnostic: `hbreak 0x0804b720` and read `r3` / `[sp+0x60]` /the image
+    name live (the arch-mismatched gdb needs `x3`/`x13`, or re-derive from `-d cpu`).
 
 Progress is verified past TZ load to ~175k SBL1 instructions. SMEM itself is still not
 built (cf. [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]); the CPR
