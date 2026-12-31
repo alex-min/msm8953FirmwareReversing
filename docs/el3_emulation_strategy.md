@@ -285,6 +285,19 @@ dispatcher where the `x20` handlers live), which `eret`s to the **S-EL1 QSEE** a
 `0x86540000`. This extends the [[The SBL1 → TZ handoff contract]] forward by one
 stage, derived by execution rather than disassembly.
 
+> [!warning] Correction (2026-12-31): `x0 = 0x865131a8` is the config blob, and in the
+> direct `PBL_TZ_BOOT` entry it is **empty**. The monitor populator `0x86500ccc` fills
+> `0x865131a8` by `memcpy(0x865131a8, [0x86513198], 0x558)`, but `[0x86513198]` (the device
+> config pointer, normally set by the SBL1→TZ handoff) is **0** — static 0 in the image, only
+> self-latched after the copy. So QSEE's S-EL1 cold-init (`0x865403e4`) copies this empty
+> `0x558` blob into its config registry `0x866140f0` (count 0), and the first registry lookup
+> (`0x865773bc(key=5)` → `0x86577800`) parks (`0x86577844`, or `0x86577330` with
+> `PBL_TZ_SKIPPARK`). This is the full root of FINDINGS frontier 3: the registry QSEE needs is
+> an **SBL1→TZ handoff artifact**, not something QSEE builds on its own. Fix: run SBL1 to the
+> handoff (blocked at its keymaster-load halt), or harvest the real `0x558` config a full SBL1
+> run assembles and seed `[0x86513198]` in `tz_reset`. See `docs/FINDINGS.md`, "Frontier 3
+> root cause: the device-config blob is a missing SBL1→TZ handoff".
+
 ### Dispatcher exercise: x20 (and x28) are caller-controlled
 
 `tz_lift.py --dispatch <idx>` jumps straight to the `x20` dispatcher
