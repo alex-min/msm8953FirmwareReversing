@@ -3840,6 +3840,36 @@ in `tz.mbn` are genuine, so no bypass), SBL1 commits TZ to `0x86500000`, continu
 SMEM setup + the remaining image loads, and finally hands off to TZ. Status also in
 [[Next steps]]; code on branch `qemu-system`.
 
+### CE-BAM init sequence captured (the model spec, `PBL_BAM_TRACE`)
+
+`PBL_BAM_TRACE=1` logs every access to `0x00700000–0x00740000`. On the authentic
+boot SBL1's BAM bring-up does **11 accesses then bails** — it never reaches pipe /
+descriptor setup, so the failure is in the top-level BAM init, not the DMA itself:
+
+```
+rd 0x704000 -> 0          read CTRL
+wr 0x704000 <- 0x00000001 set bit0  (SW reset assert)
+rd 0x704000 -> 0x00000001
+wr 0x704000 <- 0x00000000 clear     (SW reset deassert)
+rd 0x704000 -> 0x00000000
+wr 0x704000 <- 0x00020000 set bit17
+rd 0x704000 -> 0x00020000
+wr 0x704000 <- 0x00020002 set bit17|bit1 (enable)
+wr 0x704008 <- 0x00002000  (+0x08 config)
+wr 0x70407c <- 0xfffff004  (+0x7c config)
+rd 0x705000 -> 0x00000000  (+0x1000) <-- reads 0, then BAM init returns fail
+```
+
+SBL1 uses an **older BAM register layout** than mainline `drivers/dma/qcom/bam_dma.c`
+(control at offset 0, not `0x0F80`), so the kernel offset table is only a rough guide.
+The immediate fix point is the final read at **`0x704000+0x1000` (`0x00705000`)**: it
+returns 0 (zero-backed MMIO) and the BAM-open path (`0x0801f1bc`, under crypto init
+`0x0800afc0`) treats that as a failure. A faithful model must report whatever SBL1
+polls there (a revision / num-pipes / ready field — decode the check in `0x0801f1bc`),
+then service the pipe/descriptor setup and run the descriptor-pointed DDR bytes through
+the existing CE SHA model at `0x0073a000`. `PBL_BAM_TRACE` stays in the tree for that
+work.
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is

@@ -126,6 +126,9 @@ static uint32_t msm8953_read32(Msm8953Mmio *s, uint32_t a)
          (a >= 0x00079000 && a < 0x0007a000))) {
         fprintf(stderr, "[USB] rd 0x%08x -> 0x%08x\n", a, v);
     }
+    if (getenv("PBL_BAM_TRACE") && a >= 0x00700000 && a < 0x00740000) {
+        fprintf(stderr, "[BAM] rd 0x%08x -> 0x%08x\n", a, v);
+    }
 
     for (size_t i = 0; i < ARRAY_SIZE(stub_or); i++) {
         if (stub_or[i].addr == a) {
@@ -199,6 +202,9 @@ static void msm8953_write32(Msm8953Mmio *s, uint32_t wa, uint32_t val)
         ((wa >= 0x07000000 && wa < 0x07200000) ||
          (wa >= 0x00079000 && wa < 0x0007a000))) {
         fprintf(stderr, "[USB] wr 0x%08x <- 0x%08x\n", wa, val);
+    }
+    if (getenv("PBL_BAM_TRACE") && wa >= 0x00700000 && wa < 0x00740000) {
+        fprintf(stderr, "[BAM] wr 0x%08x <- 0x%08x\n", wa, val);
     }
     g_hash_table_insert(s->store, GUINT_TO_POINTER(wa), GUINT_TO_POINTER(val));
 
