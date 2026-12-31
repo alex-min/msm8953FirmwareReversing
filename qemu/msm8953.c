@@ -332,98 +332,198 @@ static void arena_patch_tick(void *opaque)
  */
 static char abl_image_path[1024];
 
-static void abl_reset(void *opaque)
+/*
+ * Synthesise just enough SMEM for abl's smem_ram_ptable_init_v1(). On real HW
+ * SBL1/RPM populate it; with no SBL1 the init asserts and halts. abl's
+ * smem_get_base() falls back to SMEM_BASE (0x86300000, inside DDR). The
+ * heap-entry table is at base + (id + 0xd) * 0x10 with 16-byte entries
+ * {allocated, offset, size, aux}; item id 0x192 must point at a ram-ptable
+ * whose first two words are the magics 0x9DA5E0A8 / 0xAF9EC4E2.
+ */
+static void synth_smem(void)
 {
-    ARMCPU *cpu = opaque;
+    uint32_t smem_heap_ent[4] = { 1, SMEM_PTABLE_OFF, 0x918, 0 };
+    uint32_t ptable[6] = {
+        0x9DA5E0A8, 0xAF9EC4E2, 1, 0, 0, 0,
+    };
+    cpu_physical_memory_write(SMEM_BASE + 0xd0 + 0x192 * 0x10,
+                              smem_heap_ent, sizeof(smem_heap_ent));
+    cpu_physical_memory_write(SMEM_BASE + SMEM_PTABLE_OFF, ptable,
+                              sizeof(ptable));
+}
+
+/* Load the PT_LOAD segments of a 32-bit ELF into guest memory at their paddr;
+ * returns the entry point. Exits on a malformed image. */
+static uint32_t load_elf32_segments(const char *path)
+{
     gchar *data = NULL;
     gsize len = 0;
     uint32_t entry, phoff;
     uint16_t phentsize, phnum, i;
 
-    if (!g_file_get_contents(abl_image_path, &data, &len, NULL)) {
-        error_report("PBL_ABL_BOOT: cannot read abl image '%s'", abl_image_path);
+    if (!g_file_get_contents(path, &data, &len, NULL)) {
+        error_report("cannot read ELF '%s'", path);
         exit(1);
     }
     if (len < 0x34 || memcmp(data, "\x7f" "ELF", 4) != 0 || data[4] != 1) {
-        error_report("PBL_ABL_BOOT: '%s' is not a 32-bit ELF", abl_image_path);
+        error_report("'%s' is not a 32-bit ELF", path);
         exit(1);
     }
-
     entry     = ldl_le_p(data + 0x18);
     phoff     = ldl_le_p(data + 0x1c);
     phentsize = lduw_le_p(data + 0x2a);
     phnum     = lduw_le_p(data + 0x2c);
-
     for (i = 0; i < phnum; i++) {
         const char *ph = data + phoff + (size_t)i * phentsize;
         uint32_t p_type   = ldl_le_p(ph + 0x00);
         uint32_t p_offset = ldl_le_p(ph + 0x04);
         uint32_t p_paddr  = ldl_le_p(ph + 0x0c);
         uint32_t p_filesz = ldl_le_p(ph + 0x10);
-
-        if (p_type != 1 /* PT_LOAD */ || p_filesz == 0) {
+        if (p_type != 1 || p_filesz == 0) {
             continue;
         }
         if ((size_t)p_offset + p_filesz > len) {
-            error_report("PBL_ABL_BOOT: segment %u out of file bounds", i);
+            error_report("ELF '%s': segment %u out of bounds", path, i);
             exit(1);
         }
         cpu_physical_memory_write(p_paddr, data + p_offset, p_filesz);
     }
     g_free(data);
+    return entry;
+}
+
+/* Same for a 64-bit ELF (tz.mbn); returns the entry point via *entry. */
+static void load_elf64_segments(const char *path, uint64_t *entry)
+{
+    gchar *data = NULL;
+    gsize len = 0;
+    uint64_t phoff;
+    uint16_t phentsize, phnum, i;
+
+    if (!g_file_get_contents(path, &data, &len, NULL)) {
+        error_report("cannot read ELF '%s'", path);
+        exit(1);
+    }
+    if (len < 0x40 || memcmp(data, "\x7f" "ELF", 4) != 0 || data[4] != 2) {
+        error_report("'%s' is not a 64-bit ELF", path);
+        exit(1);
+    }
+    *entry    = ldq_le_p(data + 0x18);
+    phoff     = ldq_le_p(data + 0x20);
+    phentsize = lduw_le_p(data + 0x36);
+    phnum     = lduw_le_p(data + 0x38);
+    for (i = 0; i < phnum; i++) {
+        const char *ph = data + phoff + (size_t)i * phentsize;
+        uint32_t p_type   = ldl_le_p(ph + 0x00);
+        uint64_t p_offset = ldq_le_p(ph + 0x08);
+        uint64_t p_paddr  = ldq_le_p(ph + 0x18);
+        uint64_t p_filesz = ldq_le_p(ph + 0x20);
+        if (p_type != 1 || p_filesz == 0) {
+            continue;
+        }
+        if (p_offset + p_filesz > len) {
+            error_report("ELF '%s': segment %u out of bounds", path, i);
+            exit(1);
+        }
+        cpu_physical_memory_write(p_paddr, data + p_offset, p_filesz);
+    }
+    g_free(data);
+}
+
+/*
+ * Drop the cortex-a53 from its AArch64-EL3 reset state into AArch32 EL1 SVC at
+ * pc. The MSM8953's AArch32 stages (PBL/SBL1/abl) expect ARM state, a
+ * privileged mode, MMU off; secure selects the SCR.NS bit (secure EL1 when
+ * clear).
+ */
+static void enter_aarch32_el1(ARMCPU *cpu, uint32_t pc, bool secure)
+{
+    CPUARMState *env = &cpu->env;
+
+    env->aarch64 = 0;
+    if (secure) {
+        env->cp15.scr_el3 &= ~SCR_NS;
+    } else {
+        env->cp15.scr_el3 |= SCR_NS;
+    }
+    cpsr_write(env, ARM_CPU_MODE_SVC | CPSR_I | CPSR_F | CPSR_A,
+               CPSR_M | CPSR_I | CPSR_F | CPSR_A | CPSR_T, CPSRWriteRaw);
+    env->regs[15] = pc;
+    arm_rebuild_hflags(env);
+}
+
+static void abl_reset(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+    uint32_t entry = load_elf32_segments(abl_image_path);
 
     /*
-     * abl runs in Secure state and makes SMC (scm_call) requests that TZ would
-     * service. With no TZ, an SMC traps to Monitor mode at MVBAR+0x08 and spins
-     * in the ROM. Install a minimal secure-monitor handler that returns success
-     * (r0=0) with zeroed results and returns to the caller (movs pc, lr), so
-     * boot-time scm_calls complete. Calls that need real data are handled as
-     * they surface. MVBAR points the monitor vector table at MONITOR_BASE; the
-     * SMC entry is at +0x08.
+     * Legacy no-TZ bypass. abl makes SMC (scm_call) requests that TZ would
+     * service; with no TZ, install a minimal secure-monitor handler that
+     * returns success (r0=0) and returns to the caller (movs pc, lr). The
+     * TZ-resident path (tz_reset) does not need this. MVBAR points the monitor
+     * vector table at MONITOR_BASE; the SMC entry is at +0x08.
      */
-    {
-        static const uint32_t mon_stub[] = {
-            0xe3a00000, /* +0x08  mov  r0, #0  */
-            0xe3a01000, /* +0x0c  mov  r1, #0  */
-            0xe3a02000, /* +0x10  mov  r2, #0  */
-            0xe3a03000, /* +0x14  mov  r3, #0  */
-            0xe1b0f00e, /* +0x18  movs pc, lr  */
-        };
-        cpu_physical_memory_write(MONITOR_BASE + 0x08, mon_stub,
-                                  sizeof(mon_stub));
-        cpu->env.cp15.mvbar = MONITOR_BASE;
+    static const uint32_t mon_stub[] = {
+        0xe3a00000, 0xe3a01000, 0xe3a02000, 0xe3a03000, 0xe1b0f00e,
+    };
+    cpu_physical_memory_write(MONITOR_BASE + 0x08, mon_stub, sizeof(mon_stub));
+    cpu->env.cp15.mvbar = MONITOR_BASE;
+
+    synth_smem();
+    enter_aarch32_el1(cpu, entry, true);
+}
+
+/*
+ * EL3-resident "full TZ" boot (PBL_TZ_BOOT). Load tz.mbn and reset the CPU to
+ * its EL3 entry (0x86500000); the cortex-a53 resets into AArch64 EL3, so TZ
+ * runs as the real secure monitor and cold-inits (VBAR_EL3, SCR_EL3, MMU, the
+ * SMC dispatcher), then eret's to Secure EL1 (QSEE).
+ *
+ * With PBL_TZ_ABL, also load abl and patch TZ's EL3 cold-init eret
+ * (0x865002d8) to instead eret to NON-secure AArch32 EL1 at abl's entry: the
+ * EL3 monitor is fully installed by that point, so abl runs non-secure with the
+ * real TZ monitor servicing its SMCs. QSEE's own cold-init is skipped (it is a
+ * separate dependency cascade that aborts to a park at 0x86577844 here); QSEE
+ * services are handled as abl surfaces a need for them. The trampoline sets
+ * SCR_EL3 = NS (RW=0 -> AArch32 lower EL, SMC enabled), ELR_EL3 = abl entry,
+ * SPSR_EL3 = 0x1d3 (AArch32 SVC, A/I/F masked), then eret.
+ */
+#define TZ_ERET_PATCH_VA 0x865002b8
+static const uint32_t tz_abl_trampoline[] = {
+    0xd2800020, /* movz x0, #1              SCR_EL3 = NS, RW=0, SMD=0 */
+    0xd51e1100, /* msr  scr_el3, x0 */
+    0xd2800000, /* movz x0, #0 */
+    0xf2b1ec00, /* movk x0, #0x8f60, lsl #16   x0 = 0x8f600000 (abl entry) */
+    0xd51e4020, /* msr  elr_el3, x0 */
+    0xd2803a60, /* movz x0, #0x1d3          AArch32 SVC, A/I/F masked */
+    0xd51e4000, /* msr  spsr_el3, x0 */
+    0xd69f03e0, /* eret */
+};
+
+static void tz_reset(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+    const char *tz_path = getenv("PBL_TZ");
+    uint64_t entry = 0;
+
+    if (!tz_path) {
+        tz_path = "dumps/tz.mbn";
+    }
+    load_elf64_segments(tz_path, &entry);
+
+    if (getenv("PBL_TZ_ABL")) {
+        const char *abl = getenv("PBL_ABL");
+        if (!abl) {
+            abl = "dumps/emmc_appsboot.mbn";
+        }
+        load_elf32_segments(abl);
+        synth_smem();
+        cpu_physical_memory_write(TZ_ERET_PATCH_VA, tz_abl_trampoline,
+                                  sizeof(tz_abl_trampoline));
     }
 
-    /*
-     * SMEM: on real HW SBL1/RPM populate the shared-memory region whose RAM
-     * partition table lk reads in smem_ram_ptable_init_v1(); with no SBL1 that
-     * init asserts and halts. abl's smem_get_base() reads a pointer at IMEM
-     * 0x0193d000 (absent here, reads 0) and falls back to SMEM_BASE 0x86300000,
-     * which is inside DDR. Synthesise just enough SMEM there: the heap-entry
-     * table is at base + (id + 0xd) * 0x10 with 16-byte entries
-     * {allocated, offset, size, aux}; item id 0x192 (SMEM_USABLE_RAM_PARTITION
-     * _TABLE) must point at a ram-ptable whose first two words are the magics
-     * 0x9DA5E0A8 / 0xAF9EC4E2 (smem_ram_ptable_init returns success on the magic
-     * match alone). Partition entries drive lk's memory map; populate them as
-     * that wall is reached.
-     */
-    {
-        uint32_t smem_heap_ent[4] = { 1, SMEM_PTABLE_OFF, 0x918, 0 };
-        uint32_t ptable[6] = {
-            0x9DA5E0A8, /* magic1 */
-            0xAF9EC4E2, /* magic2 */
-            1,          /* version */
-            0,          /* reserved */
-            0,          /* nparts (entries added as the memory-map wall is hit) */
-            0,
-        };
-        cpu_physical_memory_write(SMEM_BASE + 0xd0 + 0x192 * 0x10,
-                                  smem_heap_ent, sizeof(smem_heap_ent));
-        cpu_physical_memory_write(SMEM_BASE + SMEM_PTABLE_OFF,
-                                  ptable, sizeof(ptable));
-    }
-
-    cpu_set_pc(CPU(cpu), entry);
+    cpu_set_pc(CPU(cpu), entry);  /* AArch64 EL3 (cortex-a53 reset state) */
 }
 
 static void msm8953_init(MachineState *machine)
@@ -556,8 +656,13 @@ static void msm8953_init(MachineState *machine)
     uart_create(sysmem);
     spmi_create(sysmem);
 
-    if (getenv("PBL_ABL_BOOT")) {
-        /* Bypass PBL/SBL1/TZ: load abl into DDR and reset straight to it. */
+    if (getenv("PBL_TZ_BOOT")) {
+        /* Full-TZ boot: load tz.mbn, reset to its EL3 entry (AArch64). With
+         * PBL_TZ_ABL, also load abl and patch the EL3 cold-init eret to hand
+         * off to non-secure AArch32 abl with the TZ monitor resident. */
+        qemu_register_reset(tz_reset, cpu);
+    } else if (getenv("PBL_ABL_BOOT")) {
+        /* Legacy bypass of PBL/SBL1/TZ: load abl into DDR and reset to it. */
         const char *p = getenv("PBL_ABL");
         if (!p) {
             p = "dumps/emmc_appsboot.mbn";
