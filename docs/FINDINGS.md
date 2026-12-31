@@ -3662,6 +3662,82 @@ timer model:
 > base is non-NULL and console output appears. After that: the remaining peripheral cascade
 > and finally USB/fastboot for "usb booting".
 
+## Full-TZ QEMU bring-up: abl under real EL3+QSEE, and the heap-init wall (2026-12-31)
+
+> [!abstract]
+> The `-M msm8953` machine now defaults to **cortex-a53/AArch64** (`qemu-system-aarch64`,
+> `qemu/build.sh` → `build-msm8953-a64`), which resets into EL3 and runs the **real TZ**
+> instead of bypassing it. This supersedes [[abl direct-boot under QEMU, and the SMEM RAM-ptable wall (2026-12-30)]] (that note's "TZ is unrunnable on cortex-a7" is obsolete for the
+> system emulator). Goal: abl booting + USB/fastboot **with full TZ executing**.
+> All facts below are gdb-verified (`gdb-multiarch` on the QEMU `-s` gdbstub; REA's own
+> gdb is x86-only, so drive gdb-multiarch via a batch script). `.venv/bin/python
+> ~/.local/bin/tzdis.py 0xVA N` disassembles tz.mbn with **segment-correct** VA→offset
+> mapping — the old `0x3000`-linear mapping is wrong above ~`0x8653xxxx` (13 LOAD segs).
+
+### What boots (verified)
+
+- `PBL_TZ_BOOT=1` boots `tz.mbn` at EL3. The EL3 monitor cold-inits (VBAR_EL3=0x86504000,
+  SCR_EL3=0xe00, MMU on) and `eret`s to the Secure-EL1 QSEE body, which cold-inits.
+- `PBL_TZ_ABL=1` additionally hands off to non-secure abl. Mechanism (`tz_reset` /
+  `tz_handoff_tick` / `tz_do_handoff`): a timer watches QSEE's pc; at `0x86544b94` it
+  patches the EL3 SMC vector `0x86504400` with a small AArch64 trampoline and rewrites
+  that pc to `smc #0`. QSEE traps to EL3; the trampoline resets the NS EL1 context (the
+  `msr ..._el1, xzr` block the monitor runs at `0x865002dc`) and `eret`s to **non-secure
+  AArch32 EL1** at abl's entry `0x8f600000`. The vector is then restored for QSEE's own
+  SMCs. A plain env-poke handoff (writing CPU regs directly) instead left abl's own
+  MMU-enable faulting — the real `eret` is required.
+- Under that handoff **abl boots far**: through its cache-maintenance + MMU-enable asm
+  (`0x8f62a0xx`), into its SCM layer, and issues **real SMCs to the live EL3 monitor**
+  (first: `x0=0x02000601`, `ELR_EL3`=abl return `0x8f616fdc`, `SPSR=0x800001d3` NS-EL1
+  AArch32, `SCR=0x31` NS=1). `el3_exception_common` (`0x865012d0`) and the SMC service
+  (`0x86501b4c`) run for real.
+
+### The wall: abl's yielding SMC resumes a zeroed secure context → secure EL0 pc 0
+
+abl's SMC `0x02000601` is a **yielding** call (bit31=0). The monitor world-switches to
+the secure world: the context-restore routine at `0x86500e80` loads `ELR_EL3` from
+`[ctx+0xb8]`, `SCR_EL3` from `[ctx+0xc0]`, `SPSR_EL3` from `[ctx+0xc8]` — all **zero** —
+so the `eret` lands at **secure EL0, pc 0** (gdb: `ELR_EL3` 0x8f616fdc→0 at pc
+`0x86500ec0`; final `PSTATE=S EL0t`, `SCR=0x30`). The secure world-context
+(`0x86502c2c` returns world0=`0x8650d0b0`/world1=`0x8650d4d0`; both allocated, not null)
+has a zero saved ELR because QSEE never reached a steady state that would save a real
+secure resume point.
+
+### Root cause: QSEE cold-init panics "Can't initialize heap info"
+
+Left to run free, QSEE does **one** monitor SMC (`x0=0xb`) then hard-stops at a `b .`
+park `0x86544b94` (confirmed: runtime word `0x14000000`; `stepi` never advances; 3
+samples 4 s apart identical). The park is the tail of a **panic/halt routine**
+(`0x86544b08`: log → delay → mask IRQs on 8 lines → `b .`). Breaking there, the caller
+chain (`x30`) is `0x865c9838 bl 0x865ca6c8`; the failing site `0x865c97a0` logs severity
+3 with the string **"Can't initialize heap info"** (`0x865f4449`) and error code 8.
+
+The heap-info struct is at `0x86601c90`: `+0x10` → an (id,size) region table at
+`0x865ed648` (TZ-internal, **populated** OK: (0,0x40)(3,0x80)(1,0x10)(2,0x2000)…
+terminated by id `0x1e1`), `+0x18`=heap base `0x86300000`, `+0x28`=size `0x100000`,
+`+0x38`=state (wants 3, is 0). The failing check (`0x865c9800`): `w9 = *(u32*)*(u64*)
+0x86601c90`; field+0 = `0x863000c0` (= **SMEM base 0x86300000 + 0xc0**); `cmp w9,#1` — it
+reads **0, wants 1** → panic. So QSEE's allocator validates a header word in the SMEM
+region that our minimal machine never provisions (SMEM is zero-backed; `synth_smem`
+writes only the abl RAM-ptable items, not this heap header).
+
+> [!caution]
+> This is why the secure resume-context is zero: QSEE panics during cold-init, so it
+> never does the "yield to / boot non-secure" SMC that would save world0's ELR. The
+> `PBL_TZ_SKIPPARK` NOP of the registry abort at `0x86577844` only moves the failure
+> downstream to this heap panic.
+
+### Next step (strict full-tz, the chosen direction)
+
+Provision the SMEM state QSEE's allocator expects so heap init succeeds (at minimum make
+`*(u32*)0x863000c0 == 1`, and reverse the rest of the SMEM heap header QSEE reads via the
+init helpers `0x865c96e4`/`0x865c98cc`/`0x865c98f8` and the getter `0x865c9594`). Likely
+the full SMEM heap-header/TOC layout, not one word — QSEE's first boot-config reads are
+GCC `0x1815008 & 0x38` and TCSR `0x1940000` (`0x86501538`), then SMEM contents
+([[Cold-start device-dependency order]], SMEM class = "silent divergence"). Once QSEE
+cold-init completes and reaches its steady-state SMC service, abl's yielding SMCs should
+world-switch into a valid secure context and return cleanly; then on to USB/fastboot.
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is
