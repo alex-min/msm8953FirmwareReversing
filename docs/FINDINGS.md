@@ -4223,12 +4223,22 @@ the key is not found (`lookup == count`, or `-1`). Live at the first call: `key=
 **registry count `[0x866140fc]=0`** — the registry is still unbuilt, so lookup(0) over an
 empty table "not found" → park. So the DevCfg blob registration (frontier 1) did **not**
 populate this registry; they are separate. The registry is built by `registry_init`
-(`0x86577238`, `memcpy(0x866140f0, blob, 0x558)`) called from `0x86540440`, whose blob is the
-arg of the config-section handler `0x865403e0` — which (per the 2026-12-31 correction above)
-is **never dispatched**. **Next:** find what dispatches `0x865403e0` (the config parser that
-walks the now-registered DevCfg blob and calls section handlers) and why it has not run, or
-run before this lookup; the static source table is at `[0x865e5160] = 0x865e5bf0` (the
-`0x558`-byte, ≤11-entry config the registry should hold).
+(`0x86577238`, `memcpy(0x866140f0, blob, 0x558)`) called from `0x86540440`.
+
+> [!note] Refinement (2026-12-31, after the clock-vote fix): `registry_init` **does run**
+> now (gdb: `0x86540440` → `0x86577238` fire before the `0x86577330` park), but it copies a
+> **zero-count template**: its blob `x0 = 0x865131a8` has `[blob+0xc] = 0`, so the registry
+> count stays 0. So `registry_init` only clears/templates the table; the real entries are
+> added by a **separate per-entry registration** — right after the memcpy, `0x86540444` does
+> `mov w0,#5; bl 0x865773bc` (and `0x865773d0` reads the registry count, i.e. an add/lookup
+> path keyed by `w0`). That per-entry population is what is not happening — count is still 0
+> at the park. Note `0x865403e0` (the handler whose body contains `0x86540440`) is reached
+> here **without** its `0x865403e0` prologue firing, so execution enters the function below
+> that label; the "never dispatched" wording above refers to a breakpoint set before the
+> DevCfg/clock fixes. **Next:** trace `0x865773bc` — does it add a registry entry (store to
+> `0x86614108+`, increment `[0x866140fc]`) or only look one up? If it adds, why does the add
+> not happen / not stick; if it looks up, find the real entry-adder and the DevCfg nodes it
+> should enumerate. The static template source is `0x865131a8`.
 
 ## Harness scope and what "complete" means (2026-12-27)
 
