@@ -4031,6 +4031,28 @@ are no real voltage rails — and each individually toggleable):
 > current `arena_stubs` patch is unconditional, so a spin at a shared site catches the
 > first image through it).
 
+> [!danger] Root cause of the keymaster halt: **its load destination is not writable RAM.**
+> keymaster64's `PT_LOAD` segments target **paddr `0x0` (fsz `0x35ad9`), `0x36000`,
+> `0x75000`, `0x76000`, `0x77000`** (va==pa in the ELF). In the machine memory map
+> (`msm8953.c`) that span is the **read-only ROM alias** `0x0`–`0x18000` (`ROM_ALIAS`,
+> `ROM_SIZE 0x18000`) plus **unmapped / MMIO catch-all** `0x18000`–`0x200000`; the only
+> writable DRAM is `SRAM 0x118000`+`0x18000`, `RAM 0x200000`+`0x200000`, `ARENA 0x8000000`
+> and `DDR 0x80000000`. So there is **nowhere valid to place keymaster at paddr 0x0**. This
+> matches the park `R10=0x01000001` (class `0x01000000` = the same bad-allocation/region
+> class as the stubbed DDR/DAL error `0x01000015`) and the SDC trace halting **before** any
+> `PT_LOAD` read — SBL1 validates the destination region first and aborts.
+>
+> Interpretation: on real hardware keymaster (a 64-bit QSEE secapp) is **relocated to a
+> base QSEE/SMEM provides**; the ELF's `pa=0` is relative. Because QSEE has not executed
+> (TZ is loaded but not run) and SMEM is not provisioned, SBL1 has no base → it uses `0`
+> → the region check fails. This ties the keymaster wall to the **same unprovisioned
+> QSEE/SMEM state** as the CPR/DDR stubs (cf.
+> [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]), and also raises
+> whether this SBL1 should load keymaster directly after TZ at all (the SDC trace skips
+> `devcfg` LBA 4155 and `rpm` LBA 3811). **Next:** confirm by spin-trapping the segment
+> write site to read the actual dest address SBL1 computes (0 vs a relocated base), and
+> find where the load base/region comes from (descriptor field vs SMEM).
+
 Progress is verified past TZ load to ~175k SBL1 instructions. SMEM itself is still not
 built (cf. [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]); the CPR
 SMEM read was stubbed over rather than provisioned, so SMEM remains a later sub-project.
