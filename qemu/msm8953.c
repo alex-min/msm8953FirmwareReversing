@@ -102,6 +102,11 @@ static const struct { hwaddr addr; uint32_t mask; } stub_or[] = {
     { 0x000e1140, 0x02000000 },  /* crypto/PRNG status: bit25 ready */
     { 0x000e1004, 0x00000001 },  /* 0xe1000 mailbox: bit0 RX-ready */
     { 0x00079038, 0x00000020 },  /* QUSB2 PHY PLL_STATUS: PLL_LOCKED (bit5) */
+    /* CE-BAM (qcom,bam-v1.7.0 @0x00704000), read-only ID registers. SBL1's
+     * crypto hash path reads these during BAM init (bam.h layout: REVISION at
+     * +0x1000, NUM_PIPES at +0x1008; decode per kernel bam_dma.c). */
+    { 0x00705000, 0x00000413 },  /* BAM_REVISION: revision 0x13, num_ees 4 */
+    { 0x00705008, 0x00000010 },  /* BAM_NUM_PIPES: 16 pipes */
 };
 
 /* AND-mask forced clear on read: a self-clearing "start/busy" bit. */
@@ -127,7 +132,8 @@ static uint32_t msm8953_read32(Msm8953Mmio *s, uint32_t a)
         fprintf(stderr, "[USB] rd 0x%08x -> 0x%08x\n", a, v);
     }
     if (getenv("PBL_BAM_TRACE") && a >= 0x00700000 && a < 0x00740000) {
-        fprintf(stderr, "[BAM] rd 0x%08x -> 0x%08x\n", a, v);
+        fprintf(stderr, "[BAM] rd 0x%08x -> 0x%08x  @pc=0x%08x\n", a, v,
+                ARM_CPU(first_cpu)->env.regs[15]);
     }
 
     for (size_t i = 0; i < ARRAY_SIZE(stub_or); i++) {
@@ -204,7 +210,8 @@ static void msm8953_write32(Msm8953Mmio *s, uint32_t wa, uint32_t val)
         fprintf(stderr, "[USB] wr 0x%08x <- 0x%08x\n", wa, val);
     }
     if (getenv("PBL_BAM_TRACE") && wa >= 0x00700000 && wa < 0x00740000) {
-        fprintf(stderr, "[BAM] wr 0x%08x <- 0x%08x\n", wa, val);
+        fprintf(stderr, "[BAM] wr 0x%08x <- 0x%08x  @pc=0x%08x\n", wa, val,
+                ARM_CPU(first_cpu)->env.regs[15]);
     }
     g_hash_table_insert(s->store, GUINT_TO_POINTER(wa), GUINT_TO_POINTER(val));
 

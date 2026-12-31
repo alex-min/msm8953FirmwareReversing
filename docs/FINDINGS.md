@@ -3870,6 +3870,36 @@ then service the pipe/descriptor setup and run the descriptor-pointed DDR bytes 
 the existing CE SHA model at `0x0073a000`. `PBL_BAM_TRACE` stays in the tree for that
 work.
 
+#### `0x00705000` decoded = `BAM_REVISION`; seeding it reaches the pipe/DMA frontier
+
+`0x704000+0x1000` is **`BAM_REVISION`** and `+0x1008` is **`BAM_NUM_PIPES`** — the
+MSM8953 CE-BAM is `qcom,bam-v1.7.0` (DT), whose register map in
+`drivers/dma/qcom/bam_dma.c` (the variant with `BAM_REVISION` at `0x1000`,
+`BAM_NUM_PIPES` at `0x1008`) decodes `REVISION` in bits[7:0] and `NUM_EES` in
+bits[11:8]. SBL1 reads both through the field-reader `0x80202b0`
+(`(reg & mask) >> shift`): the version check `0x0801fbf4` accepts a revision in
+~`[6,11]`, `[0x13,0x19]` or `[0x20,0x27]` and rejects `0`.
+
+The machine now reports these as read-only ID registers (`stub_or` in `msm8953.c`):
+`BAM_REVISION = 0x413` (revision `0x13`, `num_ees` 4 — `0x13` is accepted *and* takes
+SBL1's simple default capability path, not the per-EE table path) and
+`BAM_NUM_PIPES = 0x10`. With that, SBL1 passes the version gate and runs the **full BAM
+pipe bring-up**: it resets/enables pipe 0 at `0x719000` and pipe 1 at `0x71a000` (pipe
+stride `0x1000`, pipe base `BAM+0x15000`), programs a **descriptor FIFO** at
+`P+0x81c = 0x8673bfc0` (DDR) of size `P+0x820 = 0x100`, rings `P+0x828`, and then
+**polls `P+0x800` (`0x00719800`) forever** waiting for a completion/event bit that
+never sets — because the BAM never executes the descriptor ring.
+
+> [!note]
+> This is the real DMA frontier and the remaining work: when SBL1 kicks a pipe, a
+> faithful model must walk the descriptor FIFO at `P+0x81c`, read each descriptor's
+> DDR buffer, stream it into the CE SHA engine at `0x0073a000`, then set the `P+0x800`
+> completion bit. Forcing `P+0x800` alone is **not** acceptable — the hash would be
+> wrong and TZ verify would still fail; the data must actually flow through SHA. The
+> `BAM_REVISION`/`NUM_PIPES` seed is faithful (real read-only HW ID registers) and is
+> the opposite of a bypass: it lets the genuine pipe/descriptor code run. No regression
+> — `PBL_TZ_BOOT` still reaches the QSEE park `0x86577844`.
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is
