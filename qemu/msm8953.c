@@ -332,6 +332,11 @@ static const ArenaStub arena_stubs[] = {
      * Error 0x01000015 at sbl1_mc.c:1462. Same class as the 0x080467a0 skip
      * (DRAM is mapped directly, so the config is moot) -> return success. */
     { 0x080470b0, {0x2d,0xe9,0xf0,0x43}, {0x00,0x20,0x70,0x47}, "PBL_NO_MC_STUB" },
+    /* cpr_init (0x08045fe4): CPR is on-die voltage scaling (Core Power Reduction).
+     * Its rail-config table is unpopulated here, so the rail init panics at
+     * cpr_smem.c:555 (Error 0x3060). Voltage management is moot in emulation (same
+     * rationale as the clock-verify stub) -> return success. */
+    { 0x08045fe4, {0x10,0xb5,0x40,0xf2}, {0x00,0x20,0x70,0x47}, "PBL_NO_CPR_STUB" },
     /* Force the HLOS (OS) boot path, not the charger/dload USB path. SBL1's
      * charger predicate 0x08027350 (boot reason in {2,4,5,8}) gates two sites
      * with OPPOSITE needs: the image loader (0x08021ba2, for images with
