@@ -3926,8 +3926,12 @@ verification of the real signed `tz.mbn`.
 > the output-pipe result back, then advance `P_SW_OFSTS` to the write-pointer and raise the
 > pipe's completion IRQ (the source of `dev+0x60`). Merely advancing `P_SW_OFSTS` is **not**
 > acceptable — the hash would be wrong and TZ verify would still fail; the data must flow
-> through SHA. Still to trace first: how SBL1 programs the CE at `0x0073a000` for BAM mode
-> (AUTH config, which pipe carries what). The `BAM_REVISION`/`NUM_PIPES` seed is faithful
+> through SHA. Architecture note: the CE at `0x0073a000` is a **separate QEMU device**
+> (`crypto_create`, its own `MemoryRegion`+SHA state in `crypto.h`), while the BAM/pipes live
+> in the generic MMIO store — so the BAM engine must call into the CE device's hash path, not
+> the store, and the CE's own MMIO does **not** appear in `PBL_BAM_TRACE`. Still to trace
+> first: how SBL1 programs the CE for BAM mode (AUTH config, which pipe carries what) — needs a
+> CE-specific trace. The `BAM_REVISION`/`NUM_PIPES` seed is faithful
 > (real read-only HW ID registers), the opposite of a bypass: it lets the genuine
 > pipe/descriptor code run. No regression — `PBL_TZ_BOOT` still reaches the QSEE park
 > `0x86577844`.
