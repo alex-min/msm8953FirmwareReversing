@@ -3978,18 +3978,31 @@ are no real voltage rails — and each individually toggleable):
     `0x1800`). `[r4+0x20]=5` = keymaster's `PT_LOAD` count (5).
   - **`[sp+0x60]=12` is TZ's STALE count, not keymaster's.** `12` = TZ's hashable-segment
     count (`tz.mbn` `e_phnum=13`); keymaster's own hash table has ~7 entries
-    (`code_size 0xe0`/`0x20`), not 12. So the signed-hash-table parser `0x803a3b4` read
-    **leftover TZ hash metadata** — keymaster's hash segment was never delivered into the
-    parse buffer `[r4+0x10]`/`[r4+0x14]`. The ELF loader got keymaster's segments right
-    (`5`), but the hash/cert buffer still pointed at (or still held) TZ's table.
-  - **Leading hypothesis:** keymaster's hash+cert segment is not being read from its
-    partition into the parse buffer (stale TZ data → 12), **or** SBL1 should not be loading
-    keymaster directly after TZ here and the stubbed DDR/CPR state pushed it onto a wrong
-    next-image descriptor (on real MSM8953, QSEE — not SBL1 — pulls keymaster; `km`/`devcfg`
-    GUIDs in `build_emmc.py` are documented guesses). Next diagnostic: confirm the partition
-    GUID the loader requests for image-2 and whether keymaster's hash LBA is read (add an
-    SDC/partition-lookup trace), or `hbreak 0x0804b71e` and read `r4`,`[r4+0x10]` live (the
-    arch-mismatched gdb needs `x4`/`x13`).
+    (`code_size 0xe0`/`0x20`), not 12. So the signed-hash-table parser `0x803a3b4` yielded
+    **TZ's count** even though keymaster is the image being loaded — the parse read TZ's
+    metadata, not keymaster's (the hash/cert buffer `[r4+0x10]`/`[r4+0x14]` still pointed at,
+    or still held, TZ's table). The ELF loader got keymaster's segments right (`5`).
+    (The SDC trace below shows keymaster's hash segment *is* read from eMMC, so the stale
+    table is a buffer-pointer/parse issue, not an eMMC-delivery failure.)
+  - **SDC trace (`PBL_SDC_TRACE=1`) confirms the sequence and the read.** After TZ's
+    segments (tz spans LBA 819–3810, all 11 `PT_LOAD` read), SBL1 peeks LBA 3810 then jumps
+    **straight to keymaster** (`km` partition at LBA 4237): it reads keymaster's ELF header
+    (LBA 4237, 512 B) and its **hash+cert segment** (LBA 4245, **6656 B** = `0x1a00` ≈
+    keymaster's hash-seg `fsz 0x1a08`), then **crashes before any keymaster `PT_LOAD`
+    read**. So keymaster is the intended next image (this SBL1 loads TZ→keymaster, not
+    TZ→rpm — rpm LBA 3811 and devcfg LBA 4155 are skipped), and its hash segment *is*
+    delivered. **The `12` anomaly stands:** keymaster's hash header has `code_size 0xe0` → 7
+    hashes, and `e_phnum=7` — neither is 12. `12` is still TZ's count. So after reading
+    keymaster's hash segment, the parser `0x803a3b4` nonetheless yields `[sp+0x60]=12`.
+  - **Open:** why `0x803a3b4` returns 12 for keymaster right after its hash segment is read
+    (stale buffer pointer `[r4+0x10]`/`[r4+0x14]` still → TZ's table, a parse offset that
+    reads the wrong field, or the hash-seg read lands at the wrong buffer address). Live
+    register inspection is blocked: gdb connects in **aarch64 mode** (no g-packet error, cf.
+    the arm-mode mismatch) but a hardware breakpoint on the AArch32 Thumb address `0x804b71e`
+    fires spuriously at `0x800401c` under this QEMU — AArch32 breakpoints in an aarch64
+    target are unreliable here. Next: add a temporary instruction-level trap in `msm8953.c`
+    that, on `PC==0x804b71e`, logs `r4`, `[r4+0x10]`, `[r4+0x20]`, `[sp+0x60]` via
+    `cpu_physical_memory_read` — the only reliable way to read the live state.
 
 Progress is verified past TZ load to ~175k SBL1 instructions. SMEM itself is still not
 built (cf. [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]); the CPR
