@@ -78,10 +78,21 @@ static const MemoryRegionOps sbl_timer_ops = {
     .valid.max_access_size = 4,
 };
 
+/* QSEE (S-EL1) cold-init busy-waits on a separate QTIMER frame at 0x0b024000
+ * (delay loop at tz 0x865b30b0: `now - start >= ticks`), so that frame needs
+ * the same free-running counter as SBL1's 0x0b021000. */
+#define TIMER2_BASE  0x0b024000u
+
 static void sbl_timer_create(MemoryRegion *sysmem)
 {
     Timer *t = g_new0(Timer, 1);
     MemoryRegion *mr = g_new(MemoryRegion, 1);
     memory_region_init_io(mr, NULL, &sbl_timer_ops, t, "msm8953.timer", TIMER_WINDOW);
     memory_region_add_subregion(sysmem, TIMER_BASE, mr);  /* over the catch-all */
+
+    Timer *t2 = g_new0(Timer, 1);
+    MemoryRegion *mr2 = g_new(MemoryRegion, 1);
+    memory_region_init_io(mr2, NULL, &sbl_timer_ops, t2, "msm8953.timer2",
+                          TIMER_WINDOW);
+    memory_region_add_subregion(sysmem, TIMER2_BASE, mr2);
 }

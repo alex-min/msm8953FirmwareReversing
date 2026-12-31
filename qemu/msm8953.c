@@ -29,6 +29,8 @@
 #include "sysemu/sysemu.h"
 #include "sysemu/reset.h"
 #include "target/arm/cpu.h"
+#include "exec/tb-flush.h"
+#include "exec/exec-all.h"
 
 /* From harness/pbl/address_map.py. */
 #define ROM_BASE   0x00100000
@@ -134,6 +136,15 @@ static uint32_t msm8953_read32(Msm8953Mmio *s, uint32_t a)
         if (stub_and[i].addr == a) {
             v &= ~stub_and[i].mask;
         }
+    }
+
+    /* QSEE (S-EL1) cold-init programs a hardware block at 0x004aa000 (adjacent
+     * to the TSENS thermal controller at 0x4a9000) with a multi-step
+     * config-then-poll sequence, waiting for bit31 (done/ready) to set after
+     * each write to +0x00/+0x08/+0x0c. Nothing models this block, so report
+     * bit31 set across the page so each step completes. */
+    if ((a & 0xfffff000u) == 0x004aa000u) {
+        v |= 0x80000000u;
     }
 
     /* GCC clock model: derive status bits from what the guest has written,
@@ -446,6 +457,14 @@ static void enter_aarch32_el1(ARMCPU *cpu, uint32_t pc, bool secure)
     } else {
         env->cp15.scr_el3 |= SCR_NS;
     }
+    /* Start with the EL1 MMU off, as a reset non-secure EL1 would. SCTLR_EL1 is
+     * not security-banked in AArch64, so a running secure QSEE leaves its MMU
+     * enable and TTBRs here; without the monitor's world-switch restoring the
+     * non-secure EL1 context, abl would otherwise run under QSEE's page tables.
+     */
+    env->cp15.sctlr_el[1] &= ~(SCTLR_M | SCTLR_C | SCTLR_I);
+    env->cp15.ttbr0_el[1] = 0;
+    env->cp15.ttbr1_el[1] = 0;
     cpsr_write(env, ARM_CPU_MODE_SVC | CPSR_I | CPSR_F | CPSR_A,
                CPSR_M | CPSR_I | CPSR_F | CPSR_A | CPSR_T, CPSRWriteRaw);
     env->regs[15] = pc;
@@ -480,26 +499,68 @@ static void abl_reset(void *opaque)
  * runs as the real secure monitor and cold-inits (VBAR_EL3, SCR_EL3, MMU, the
  * SMC dispatcher), then eret's to Secure EL1 (QSEE).
  *
- * With PBL_TZ_ABL, also load abl and patch TZ's EL3 cold-init eret
- * (0x865002d8) to instead eret to NON-secure AArch32 EL1 at abl's entry: the
- * EL3 monitor is fully installed by that point, so abl runs non-secure with the
- * real TZ monitor servicing its SMCs. QSEE's own cold-init is skipped (it is a
- * separate dependency cascade that aborts to a park at 0x86577844 here); QSEE
- * services are handled as abl surfaces a need for them. The trampoline sets
- * SCR_EL3 = NS (RW=0 -> AArch32 lower EL, SMC enabled), ELR_EL3 = abl entry,
- * SPSR_EL3 = 0x1d3 (AArch32 SVC, A/I/F masked), then eret.
+ * With PBL_TZ_ABL, also load abl and let TZ eret to QSEE normally so QSEE runs
+ * its full cold-init (bringing up the secure peripherals and the SMC-handling
+ * state abl's scm_calls need). QSEE cold-init ends at a terminal park (b . at
+ * 0x86544b94 with the current peripheral models). A handoff timer watches for
+ * that PC and then drops the CPU into NON-secure AArch32 EL1 at abl's entry
+ * (enter_aarch32_el1): the EL3 monitor and QSEE are both resident, so abl runs
+ * non-secure with the real TZ servicing its SMCs. The QSEE park VA is
+ * overridable via PBL_TZ_QSEE_PARK.
+ *
+ * To reach QSEE's terminal park the registry abort at 0x86577844 must be
+ * skipped (a lookup parks when the entry count at 0x866140fc is 0, an earlier
+ * registration our environment does not satisfy); the abl path does this
+ * unconditionally (as does PBL_TZ_SKIPPARK on its own, for study).
  */
-#define TZ_ERET_PATCH_VA 0x865002b8
-static const uint32_t tz_abl_trampoline[] = {
-    0xd2800020, /* movz x0, #1              SCR_EL3 = NS, RW=0, SMD=0 */
-    0xd51e1100, /* msr  scr_el3, x0 */
-    0xd2800000, /* movz x0, #0 */
-    0xf2b1ec00, /* movk x0, #0x8f60, lsl #16   x0 = 0x8f600000 (abl entry) */
-    0xd51e4020, /* msr  elr_el3, x0 */
-    0xd2803a60, /* movz x0, #0x1d3          AArch32 SVC, A/I/F masked */
-    0xd51e4000, /* msr  spsr_el3, x0 */
-    0xd69f03e0, /* eret */
-};
+static QEMUTimer *tz_handoff_timer;
+static uint64_t tz_qsee_park = 0x86544b94;
+static uint32_t tz_abl_entry;
+
+static bool tz_handoff_armed;
+
+static void tz_skip_registry_park(void)
+{
+    uint32_t nop = 0xd503201f;  /* NOP the b.eq 0x86577844 at 0x86577814 */
+    cpu_physical_memory_write(0x86577814, &nop, sizeof(nop));
+}
+
+/*
+ * Run on the vCPU thread, with it halted at a safe point (scheduled via
+ * async_safe_run_on_cpu): drop from the parked QSEE state (Secure EL1 AArch64)
+ * to NON-secure AArch32 EL1 at abl's entry. Doing this from the iothread timer
+ * while the vCPU spins in a self-branching park TB did not take effect; the
+ * safe-work callback guarantees the change is seen and the stale TB re-looked.
+ * The EL3 monitor and QSEE stay resident, so abl's scm_calls reach real TZ.
+ */
+static void tz_do_handoff(CPUState *cs, run_on_cpu_data data)
+{
+    enter_aarch32_el1(ARM_CPU(cs), tz_abl_entry, false);
+    tlb_flush(cs);
+    tb_flush(cs);
+}
+
+/* Watch for QSEE's cold-init terminal park; then hand off to non-secure abl. */
+static void tz_handoff_tick(void *opaque)
+{
+    ARMCPU *cpu = ARM_CPU(first_cpu);
+    CPUARMState *env = &cpu->env;
+
+    if (getenv("PBL_TZ_TRACE")) {
+        static unsigned long n;
+        if ((n++ & 0x3f) == 0) {
+            fprintf(stderr, "[TZ-HANDOFF] tick a64=%d pc=0x%llx r15=0x%x armed=%d\n",
+                    is_a64(env), (unsigned long long)env->pc,
+                    (unsigned)env->regs[15], tz_handoff_armed);
+        }
+    }
+    if (!tz_handoff_armed && is_a64(env) && env->pc == tz_qsee_park) {
+        tz_handoff_armed = true;
+        async_safe_run_on_cpu(CPU(cpu), tz_do_handoff, RUN_ON_CPU_NULL);
+        return;
+    }
+    timer_mod(tz_handoff_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+}
 
 static void tz_reset(void *opaque)
 {
@@ -512,15 +573,26 @@ static void tz_reset(void *opaque)
     }
     load_elf64_segments(tz_path, &entry);
 
+    if (getenv("PBL_TZ_SKIPPARK")) {
+        tz_skip_registry_park();
+    }
+
     if (getenv("PBL_TZ_ABL")) {
         const char *abl = getenv("PBL_ABL");
+        const char *park = getenv("PBL_TZ_QSEE_PARK");
         if (!abl) {
             abl = "dumps/emmc_appsboot.mbn";
         }
-        load_elf32_segments(abl);
+        if (park) {
+            tz_qsee_park = strtoull(park, NULL, 0);
+        }
+        tz_abl_entry = load_elf32_segments(abl);
         synth_smem();
-        cpu_physical_memory_write(TZ_ERET_PATCH_VA, tz_abl_trampoline,
-                                  sizeof(tz_abl_trampoline));
+        tz_skip_registry_park();
+        tz_handoff_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, tz_handoff_tick,
+                                        NULL);
+        timer_mod(tz_handoff_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
     }
 
     cpu_set_pc(CPU(cpu), entry);  /* AArch64 EL3 (cortex-a53 reset state) */
