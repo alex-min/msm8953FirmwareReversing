@@ -457,14 +457,23 @@ static void enter_aarch32_el1(ARMCPU *cpu, uint32_t pc, bool secure)
     } else {
         env->cp15.scr_el3 |= SCR_NS;
     }
-    /* Start with the EL1 MMU off, as a reset non-secure EL1 would. SCTLR_EL1 is
-     * not security-banked in AArch64, so a running secure QSEE leaves its MMU
-     * enable and TTBRs here; without the monitor's world-switch restoring the
-     * non-secure EL1 context, abl would otherwise run under QSEE's page tables.
-     */
-    env->cp15.sctlr_el[1] &= ~(SCTLR_M | SCTLR_C | SCTLR_I);
-    env->cp15.ttbr0_el[1] = 0;
-    env->cp15.ttbr1_el[1] = 0;
+    /* Reset the EL1 translation/control context to its cold state, as the EL3
+     * monitor does before booting the non-secure world (the msr ..._el1, xzr
+     * block at tz 0x865002dc). These EL1 system registers are not
+     * security-banked in AArch64, so a running secure QSEE leaves its MMU
+     * enable, TTBRs and TCR here; without this reset abl's own MMU-enable runs
+     * under QSEE's stale translation control and the next fetch faults. */
+    if (!secure) {
+        env->cp15.sctlr_el[1] = 0;
+        env->cp15.ttbr0_el[1] = 0;
+        env->cp15.ttbr1_el[1] = 0;
+        env->cp15.tcr_el[1] = 0;
+        env->cp15.mair_el[1] = 0;
+        env->cp15.vbar_el[1] = 0;
+        env->cp15.contextidr_el[1] = 0;
+    } else {
+        env->cp15.sctlr_el[1] &= ~(SCTLR_M | SCTLR_C | SCTLR_I);
+    }
     cpsr_write(env, ARM_CPU_MODE_SVC | CPSR_I | CPSR_F | CPSR_A,
                CPSR_M | CPSR_I | CPSR_F | CPSR_A | CPSR_T, CPSRWriteRaw);
     env->regs[15] = pc;
@@ -519,6 +528,26 @@ static uint32_t tz_abl_entry;
 
 static bool tz_handoff_armed;
 
+/* EL3 vector base TZ installs (VBAR_EL3 = 0x86504000); +0x400 is the
+ * lower-EL-AArch64 synchronous vector, where QSEE's smc from S-EL1 lands. */
+#define TZ_SMC_VEC_A64  0x86504400
+
+/*
+ * AArch64 EL3 trampoline, installed at the SMC vector for the handoff smc: it
+ * resets the EL1 translation/control context (the msr ..._el1, xzr block the
+ * monitor runs at tz 0x865002dc before booting non-secure) and eret's to
+ * NON-secure AArch32 EL1 at abl's entry (SCR_EL3 = NS, RW=0 -> AArch32 lower
+ * EL, SMC enabled; ELR_EL3 = 0x8f600000; SPSR_EL3 = 0x1d3, AArch32 SVC, A/I/F
+ * masked). Using the CPU's real eret (vs a direct env write) gives abl the same
+ * clean non-secure entry that boots it past its own MMU enable.
+ */
+static const uint32_t tz_abl_trampoline[] = {
+    0xd518101f, 0xd518201f, 0xd518203f, 0xd518205f, 0xd518a21f,
+    0xd518c01f, 0xd518d03f, 0xd2800020, 0xd51e1100, 0xd2800000,
+    0xf2b1ec00, 0xd51e4020, 0xd2803a60, 0xd51e4000, 0xd69f03e0,
+};
+static uint32_t tz_saved_vec[ARRAY_SIZE(tz_abl_trampoline)];
+
 static void tz_skip_registry_park(void)
 {
     uint32_t nop = 0xd503201f;  /* NOP the b.eq 0x86577844 at 0x86577814 */
@@ -526,21 +555,26 @@ static void tz_skip_registry_park(void)
 }
 
 /*
- * Run on the vCPU thread, with it halted at a safe point (scheduled via
- * async_safe_run_on_cpu): drop from the parked QSEE state (Secure EL1 AArch64)
- * to NON-secure AArch32 EL1 at abl's entry. Doing this from the iothread timer
- * while the vCPU spins in a self-branching park TB did not take effect; the
- * safe-work callback guarantees the change is seen and the stale TB re-looked.
- * The EL3 monitor and QSEE stay resident, so abl's scm_calls reach real TZ.
+ * Run on the vCPU thread with it halted at a safe point (async_safe_run_on_cpu,
+ * so the code writes land and the stale self-looping park TB is re-translated):
+ * save the EL3 SMC vector, overwrite it with the abl trampoline, and rewrite
+ * QSEE's terminal park (b .) to smc #0. QSEE's next fetch traps to EL3 and the
+ * trampoline eret's to non-secure abl. The EL3 monitor and QSEE stay resident,
+ * so abl's scm_calls reach real TZ.
  */
 static void tz_do_handoff(CPUState *cs, run_on_cpu_data data)
 {
-    enter_aarch32_el1(ARM_CPU(cs), tz_abl_entry, false);
-    tlb_flush(cs);
+    uint32_t smc = 0xd4000003;  /* smc #0 */
+
+    cpu_physical_memory_read(TZ_SMC_VEC_A64, tz_saved_vec, sizeof(tz_saved_vec));
+    cpu_physical_memory_write(TZ_SMC_VEC_A64, tz_abl_trampoline,
+                              sizeof(tz_abl_trampoline));
+    cpu_physical_memory_write(tz_qsee_park, &smc, sizeof(smc));
     tb_flush(cs);
 }
 
-/* Watch for QSEE's cold-init terminal park; then hand off to non-secure abl. */
+/* Watch for QSEE's cold-init terminal park; arm the handoff; once abl is
+ * running non-secure, restore the EL3 SMC vector for its own scm_calls. */
 static void tz_handoff_tick(void *opaque)
 {
     ARMCPU *cpu = ARM_CPU(first_cpu);
@@ -548,8 +582,8 @@ static void tz_handoff_tick(void *opaque)
 
     if (getenv("PBL_TZ_TRACE")) {
         static unsigned long n;
-        if ((n++ & 0x3f) == 0) {
-            fprintf(stderr, "[TZ-HANDOFF] tick a64=%d pc=0x%llx r15=0x%x armed=%d\n",
+        if (tz_handoff_armed || (n++ & 0x3f) == 0) {
+            fprintf(stderr, "[TZ-HANDOFF] a64=%d pc=0x%llx r15=0x%x armed=%d\n",
                     is_a64(env), (unsigned long long)env->pc,
                     (unsigned)env->regs[15], tz_handoff_armed);
         }
@@ -557,9 +591,14 @@ static void tz_handoff_tick(void *opaque)
     if (!tz_handoff_armed && is_a64(env) && env->pc == tz_qsee_park) {
         tz_handoff_armed = true;
         async_safe_run_on_cpu(CPU(cpu), tz_do_handoff, RUN_ON_CPU_NULL);
-        return;
+    } else if (tz_handoff_armed && !is_a64(env) &&
+               env->regs[15] >= tz_abl_entry &&
+               env->regs[15] < tz_abl_entry + 0x200000) {
+        cpu_physical_memory_write(TZ_SMC_VEC_A64, tz_saved_vec,
+                                  sizeof(tz_saved_vec));
+        return;  /* abl running non-secure; vector restored, stop polling */
     }
-    timer_mod(tz_handoff_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+    timer_mod(tz_handoff_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 5);
 }
 
 static void tz_reset(void *opaque)
