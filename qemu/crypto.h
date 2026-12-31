@@ -125,6 +125,12 @@ static void crypto_finish(Crypto *c)
     for (int i = 0; i < 8; i++) {
         c->regs[(CE_R_AUTH_IV0 + 4 * i) / 4] = bswap32(c->state[i]);
     }
+    if (getenv("PBL_CE_TRACE")) {
+        fprintf(stderr, "[CE] digest(seg=0x%x last=%d): "
+                "%08x%08x%08x%08x%08x%08x%08x%08x\n", n, c->last,
+                c->state[0], c->state[1], c->state[2], c->state[3],
+                c->state[4], c->state[5], c->state[6], c->state[7]);
+    }
     g_free(owned);
     c->seg_active = false;
 }
@@ -150,6 +156,9 @@ static void crypto_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     uint32_t v = (uint32_t)val;
     if (off >= CE_WINDOW) {
         return;
+    }
+    if (getenv("PBL_CE_TRACE")) {
+        fprintf(stderr, "[CE] wr +0x%03x <- 0x%08x\n", (unsigned)off, v);
     }
     c->regs[off / 4] = v;
 
@@ -189,10 +198,57 @@ static const MemoryRegionOps crypto_ops = {
     .valid.max_access_size = 4,
 };
 
+/* The single CE instance, so the BAM engine (bam.h) can stream pipe data into
+ * the hash path the way the DATA_IN FIFO does for the PBL. */
+static Crypto *g_crypto;
+
+/*
+ * Feed `len` bytes delivered over BAM DMA into the CE's current segment. SBL1
+ * programs the CE (AUTH_SEG_CFG/SIZE, AUTH_IV, GOPROC=1) by MMIO exactly as the
+ * PBL does, but streams the data through the crypto BAM pipe instead of the
+ * DATA_IN FIFO; this is the BAM-side equivalent of the DATA_IN branch of
+ * crypto_write. Only the AUTH_SEG_SIZE bytes are authenticated (crypto_finish
+ * hashes c->seg); any extra transfer/padding bytes are ignored.
+ */
+static void crypto_feed_bam(const uint8_t *data, uint32_t len)
+{
+    Crypto *c = g_crypto;
+    if (!c || !c->seg_active) {
+        return;
+    }
+    if (c->fifo_len + len > c->fifo_cap) {
+        c->fifo_cap = c->fifo_len + len;
+        if (c->fifo_cap < c->seg) {
+            c->fifo_cap = c->seg;
+        }
+        c->fifo = g_realloc(c->fifo, c->fifo_cap);
+    }
+    memcpy(c->fifo + c->fifo_len, data, len);
+    c->fifo_len += len;
+    if (c->fifo_len >= c->seg) {
+        crypto_finish(c);
+    }
+}
+
+/* Copy the CE's 8 AUTH_IV result words (the SHA-256 digest, as the HW presents
+ * them) into out[32], for a BAM consumer pipe that DMAs the hash to memory. */
+static void crypto_read_digest(uint8_t out[32])
+{
+    Crypto *c = g_crypto;
+    if (!c) {
+        memset(out, 0, 32);
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        stl_le_p(out + 4 * i, c->regs[(CE_R_AUTH_IV0 + 4 * i) / 4]);
+    }
+}
+
 static void crypto_create(MemoryRegion *sysmem)
 {
     Crypto *c = g_new0(Crypto, 1);
     MemoryRegion *mr = g_new(MemoryRegion, 1);
     memory_region_init_io(mr, NULL, &crypto_ops, c, "msm8953.crypto", CE_WINDOW);
     memory_region_add_subregion(sysmem, CE_BASE, mr);  /* over the catch-all */
+    g_crypto = c;
 }

@@ -122,6 +122,8 @@ static uint32_t mmio_raw(Msm8953Mmio *s, uint32_t addr)
                             GUINT_TO_POINTER(addr)));
 }
 
+#include "bam.h"
+
 static uint32_t msm8953_read32(Msm8953Mmio *s, uint32_t a)
 {
     uint32_t v = mmio_raw(s, a);
@@ -215,6 +217,12 @@ static void msm8953_write32(Msm8953Mmio *s, uint32_t wa, uint32_t val)
                 ARM_CPU(first_cpu)->env.regs[15]);
     }
     g_hash_table_insert(s->store, GUINT_TO_POINTER(wa), GUINT_TO_POINTER(val));
+
+    if (bam_is_pipe_doorbell(wa)) {
+        bam_pipe_doorbell(s, wa & ~0xfffu, val);
+    } else if (bam_is_pipe_reset(wa) && val) {
+        bam_pipe_reset(s, wa & ~0xfffu);
+    }
 
     /* APCS command/acknowledge handshake (TZ cold-init FSM at 0x865017ec,
      * reproduced from harness/tz_lift.py _on_apcs_cmd). The FSM writes a command
