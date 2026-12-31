@@ -3911,6 +3911,14 @@ read-pointer never advances. BAM descriptors are the standard 8 bytes
 `{u32 buf_addr, u16 size, u16 flags}`. Pipe 0 is the CE **input** (data→engine), pipe 1
 the CE **output** (hash←engine).
 
+The first pipe-0 descriptor was dumped from DDR (QEMU monitor `xp`) and confirms this is
+the **real TZ verification hash**, not a self-test: `addr=0x8673d040, size=0x3c0`
+(960 B), `flags=0xc000` (EOT+INT). The buffer at `0x8673d040` begins `30 82 03 8f …` —
+a DER ASN.1 `SEQUENCE` of length `0x038f`, i.e. the image's cert/signature segment
+(the `0x393`-byte hash segment, padded). Pipe 1's output descriptor is still zero when
+the poll begins. So the DMA model must hash genuine bytes; this is cryptographic
+verification of the real signed `tz.mbn`.
+
 > [!note]
 > **Remaining work = the BAM DMA engine** (a new `qemu/bam.h`): on a write to `P_DESC_WP`,
 > walk the descriptors from `P_DESC_FIFO_ADDR` between read- and write-pointer, read each
