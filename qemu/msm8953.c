@@ -246,6 +246,29 @@ static void msm8953_ram(const char *name, hwaddr base, uint64_t size)
     memory_region_add_subregion(get_system_memory(), base, mr);
 }
 
+/* Like msm8953_ram, but preload the region from a file (truncated to size).
+ * Used for QFPROM: the PBL reads real fuse bits (e.g. the boot-path selector at
+ * 0xa602c bit5) and zero fuses send it down a wrong branch into unmapped RAM. */
+static void msm8953_ram_file(const char *name, hwaddr base, uint64_t size,
+                             const char *path)
+{
+    MemoryRegion *mr = g_new(MemoryRegion, 1);
+    gchar *data = NULL;
+    gsize len = 0;
+
+    memory_region_init_ram(mr, NULL, name, size, &error_fatal);
+    memory_region_add_subregion(get_system_memory(), base, mr);
+    if (path && g_file_get_contents(path, &data, &len, NULL)) {
+        if (len > size) {
+            len = size;
+        }
+        memcpy(memory_region_get_ram_ptr(mr), data, len);
+        g_free(data);
+    } else if (path) {
+        warn_report("could not load '%s' into %s", path, name);
+    }
+}
+
 /*
  * SBL1 arena stubs, applied once the PBL has authenticated and loaded SBL1 into
  * the arena. Patching the eMMC image would fail the PBL's SHA-256 check;
@@ -632,6 +655,19 @@ static void tz_reset(void *opaque)
      * it for every TZ boot (not only the abl handoff). */
     synth_smem();
 
+    /* QSEE reads device config nodes (e.g. /dev/icbcfg/boot) from the DevCfg
+     * blob SBL1 normally loads; place it at its own load VAs (0x866e6000). */
+    {
+        const char *dcfg = getenv("PBL_DEVCFG");
+        uint64_t dcfg_entry = 0;
+        if (!dcfg) {
+            dcfg = "dumps/devcfg.mbn";
+        }
+        if (!getenv("PBL_NO_DEVCFG")) {
+            load_elf64_segments(dcfg, &dcfg_entry);
+        }
+    }
+
     if (getenv("PBL_TZ_SKIPPARK")) {
         tz_skip_registry_park();
     }
@@ -654,6 +690,58 @@ static void tz_reset(void *opaque)
     }
 
     cpu_set_pc(CPU(cpu), entry);  /* AArch64 EL3 (cortex-a53 reset state) */
+}
+
+/*
+ * SBL1 boot (PBL_SBL1_BOOT): run the real SBL1 so it sets up DDR/SMEM/config the
+ * way TZ expects, instead of hand-synthesising that state. The BootROM (PBL) is
+ * not available, so load sbl1.mbn's segments straight into the arena and enter
+ * its entry in AArch32. On the real a53 SBL1 runs at EL3-AArch32, but a53's EL3
+ * is AArch64-only, so we run it at secure EL1-AArch32 (MMU off) -- the lowest-
+ * friction state for its hw-init code; EL3-only accesses are handled as they
+ * surface. The arena stubs (DDR/clock/HLOS) are applied as in the PBL flow.
+ */
+#define SBL1_TRAMPOLINE 0x08004000  /* free arena below SBL1's 0x08005000 seg */
+
+/* Install an AArch64 EL3 trampoline that erets to AArch32 secure EL1 (SPSR
+ * 0x1d3) at `entry`, and point the reset PC at it. SCR_EL3=0 => NS=0 (secure),
+ * RW=0 (lower EL AArch32). A real eret is needed because env-poking EL3->EL1
+ * from reset lands in an illegal mode; on the a53 EL3 is AArch64-only, so the
+ * AArch32 PBL/SBL1 cannot run at EL3 and run at secure EL1 instead. */
+static void install_a32_secure_trampoline(ARMCPU *cpu, uint32_t entry)
+{
+    uint32_t tramp[8] = {
+        0xd2800000,  /* movz x0, #0            */
+        0xd51e1100,  /* msr  scr_el3, x0       */
+        0xd2900000,  /* movz x0, #<entry_lo>   (patched) */
+        0xf2a00000,  /* movk x0, #<entry_hi>,lsl#16 (patched) */
+        0xd51e4020,  /* msr  elr_el3, x0       */
+        0xd2803a60,  /* movz x0, #0x1d3        */
+        0xd51e4000,  /* msr  spsr_el3, x0      */
+        0xd69f03e0,  /* eret                   */
+    };
+    tramp[2] = 0xd2800000 | ((entry & 0xffff) << 5);          /* movz x0,#lo */
+    tramp[3] = 0xf2a00000 | (((entry >> 16) & 0xffff) << 5);  /* movk x0,#hi,lsl16 */
+    cpu_physical_memory_write(SBL1_TRAMPOLINE, tramp, sizeof(tramp));
+    cpu_set_pc(CPU(cpu), SBL1_TRAMPOLINE);  /* run trampoline at EL3, then eret */
+}
+
+/* Authentic PBL boot: run the real BootROM in AArch32 from its reset vector
+ * (0x0, the ROM alias) so it does the genuine SBL1 load + entry-state setup. */
+static void pbl_reset(void *opaque)
+{
+    install_a32_secure_trampoline(ARM_CPU(opaque), ROM_ALIAS);
+}
+
+static void sbl1_reset(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+    const char *sbl1 = getenv("PBL_SBL1");
+
+    if (!sbl1) {
+        sbl1 = "dumps/sbl1.mbn";
+    }
+    install_a32_secure_trampoline(cpu, load_elf32_segments(sbl1));
 }
 
 static void msm8953_init(MachineState *machine)
@@ -688,7 +776,8 @@ static void msm8953_init(MachineState *machine)
      * (PBL_TZ_BOOT) and abl direct-boot (PBL_ABL_BOOT) load their own image and
      * set the reset PC, so a missing -bios is not fatal for them. */
     if (!machine->firmware) {
-        if (!getenv("PBL_TZ_BOOT") && !getenv("PBL_ABL_BOOT")) {
+        if (!getenv("PBL_TZ_BOOT") && !getenv("PBL_ABL_BOOT") &&
+            !getenv("PBL_SBL1_BOOT")) {
             error_report("no BootROM: pass -bios dumps/msm8953.bootrom.bin");
             exit(1);
         }
@@ -735,7 +824,13 @@ static void msm8953_init(MachineState *machine)
         g_free(data);
     }
 
-    msm8953_ram("msm8953.qfprom", QFPROM_BASE, QFPROM_SIZE);
+    {
+        const char *qf = getenv("PBL_QFPROM");
+        if (!qf) {
+            qf = "dumps/qfprom.bin";
+        }
+        msm8953_ram_file("msm8953.qfprom", QFPROM_BASE, QFPROM_SIZE, qf);
+    }
     msm8953_ram("msm8953.sram", SRAM_BASE, SRAM_SIZE);
     msm8953_ram("msm8953.ram", RAM_BASE, RAM_SIZE);
     msm8953_ram("msm8953.arena", ARENA_BASE, ARENA_SIZE);
@@ -791,6 +886,13 @@ static void msm8953_init(MachineState *machine)
          * PBL_TZ_ABL, also load abl and patch the EL3 cold-init eret to hand
          * off to non-secure AArch32 abl with the TZ monitor resident. */
         qemu_register_reset(tz_reset, cpu);
+    } else if (getenv("PBL_SBL1_BOOT")) {
+        /* Run real SBL1 in AArch32 to set up DDR/SMEM/config for TZ. */
+        qemu_register_reset(sbl1_reset, cpu);
+        arena_patch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, arena_patch_tick,
+                                         NULL);
+        timer_mod(arena_patch_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
     } else if (getenv("PBL_ABL_BOOT")) {
         /* Legacy bypass of PBL/SBL1/TZ: load abl into DDR and reset to it. */
         const char *p = getenv("PBL_ABL");
@@ -799,15 +901,20 @@ static void msm8953_init(MachineState *machine)
         }
         g_strlcpy(abl_image_path, p, sizeof(abl_image_path));
         qemu_register_reset(abl_reset, cpu);
-    } else if (!getenv("PBL_NO_DDR_STUB")) {
-        arena_patch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, arena_patch_tick,
-                                         NULL);
-        timer_mod(arena_patch_timer,
-                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+    } else {
+        /* Authentic PBL path: run the real BootROM in AArch32 (a53 resets to
+         * AArch64 EL3; pbl_reset erets down to secure EL1 AArch32 at the reset
+         * vector). The PBL loads SBL1 and hands it the genuine entry state. */
+        if (machine->firmware) {
+            qemu_register_reset(pbl_reset, cpu);
+        }
+        if (!getenv("PBL_NO_DDR_STUB")) {
+            arena_patch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                             arena_patch_tick, NULL);
+            timer_mod(arena_patch_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+        }
     }
-
-    /* The CPU resets to 0x0 (the ROM alias) and runs the real reset vector,
-     * unless PBL_ABL_BOOT redirects reset to the abl entry (abl_reset). */
 }
 
 static void msm8953_machine_init(MachineClass *mc)
