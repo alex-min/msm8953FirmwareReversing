@@ -3727,16 +3727,31 @@ writes only the abl RAM-ptable items, not this heap header).
 > `PBL_TZ_SKIPPARK` NOP of the registry abort at `0x86577844` only moves the failure
 > downstream to this heap panic.
 
-### Next step (strict full-tz, the chosen direction)
+### Progress: SMEM provisioning unblocks the cascade, stage by stage
 
-Provision the SMEM state QSEE's allocator expects so heap init succeeds (at minimum make
-`*(u32*)0x863000c0 == 1`, and reverse the rest of the SMEM heap header QSEE reads via the
-init helpers `0x865c96e4`/`0x865c98cc`/`0x865c98f8` and the getter `0x865c9594`). Likely
-the full SMEM heap-header/TOC layout, not one word — QSEE's first boot-config reads are
-GCC `0x1815008 & 0x38` and TCSR `0x1940000` (`0x86501538`), then SMEM contents
-([[Cold-start device-dependency order]], SMEM class = "silent divergence"). Once QSEE
-cold-init completes and reaches its steady-state SMC service, abl's yielding SMCs should
-world-switch into a valid secure context and return cleanly; then on to USB/fastboot.
+`synth_smem` (called for every TZ boot now) writes the SMEM global header — `struct
+smem_header`: `proc_comm[4]`(0x40)+`version[32]`(0x80) put `smem_heap_info` at **+0xc0** =
+`{initialized=1, free_offset, heap_remaining, reserved}`. Heap-init (`0x865c9790`) runs
+**lazily from the first `smem_get` (`0x865c9ef4`)**, so `initialized==1` is what clears
+the "Can't initialize heap info" panic. With it, QSEE advances to its first real item
+fetch, **item 0x89** (`0x865b3184`: item present, byte[+1]==0, reads a config word at
+[+4]); a TOC entry (`SMEM+0xd0+id*0x10` = `{allocated,offset,size,aux}`) + data blob for
+it advances QSEE again, to the next gated sub-init **`0x8654026c`** (→ `0x8654088c`).
+
+> [!caution]
+> QSEE cold init is a **long gated cascade**: each sub-init returns 0 or QSEE logs
+> (`0x86549428`) and parks at a `b .` (the string is often just `"(%x)"`). Completing it
+> means reconstructing the SMEM/config state SBL1/RPM build. We have **no ground-truth
+> SMEM dump**, so item contents are inferences (item 0x89 = zeros, header
+> free_offset/heap_remaining guessed) and carry the "silent divergence" risk flagged in
+> [[Cold-start device-dependency order]]. This is plausibly a multi-session effort; an
+> SMEM dump from the device, or running SBL1 to populate SMEM, would de-risk it. QSEE's
+> first boot-config reads are GCC `0x1815008 & 0x38` and TCSR `0x1940000` (`0x86501538`).
+
+Because QSEE now parks *before* `0x86544b94`, the `PBL_TZ_ABL` handoff no longer triggers;
+it was always a bridge, to be removed once the real TZ completes init and boots abl
+itself (saving a valid secure re-entry context), after which abl's yielding SMCs return
+cleanly and work can move on to USB/fastboot.
 
 ## Harness scope and what "complete" means (2026-12-27)
 
