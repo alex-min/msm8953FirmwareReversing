@@ -4113,6 +4113,22 @@ cold-init step builds the `0x86614000` registry (count `+0xfc`, `0x78`-stride en
 `+0x108`) and why it is skipped — a QSEE-internal cold-init ordering dependency, now that
 real SMEM is in place.
 
+**Registry builder + the `0x86614000` global block mapped.** A per-word `adrp` scan of the
+QSEE body (0x86540000+) finds **126** references to page `0x86614000` — it is QSEE's main
+global-data block. The `+0xf0` lookup registry (entries `0x78` wide, max `0xb`=11, count at
+`+0xfc`) is **initialized at `0x86577248`**: `adrp x0,0x86614000; add x0,x0,#0xf0; mov
+w2,#0x558; mov x1,x8; bl 0x8658a994` — i.e. `init(dst=0x866140f0, src=x8, len=0x558)`. So
+the registry is built by the function containing `0x86577248` via `0x8658a994`; the park at
+`0x86577800` means that builder has **not run before** the lookup (cold-init ordering).
+Other sub-structures in the block (for later): `+0x80` (another `0x78`/`0x10`-stride table),
+`+0xc0`/`+0xc8` (object ptr + flag byte), `+0xd0`/`+0xd8`/`+0xe0`/`+0xe8` (range bounds +
+an object with a `[+0x20]` count), flags at `+0x648`–`+0x651`, lists at `+0x658`/`+0x660`,
+`+0x680`–`+0x6f8` (objects freed via `0x865a64d4`), dispatch table at `+0x708` (`br`
+through `[+0x78/0x88/0x98]`), `+0x718` (`0x60`-stride table), `+0xd18`/`+0xd28`.
+**Next:** disasm the function around `0x86577248` to see its guard (why the builder is
+skipped) and find its caller in the QSEE cold-init chain; `0x8658a994` is the init/copy
+primitive.
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is
