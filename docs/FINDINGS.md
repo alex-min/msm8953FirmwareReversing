@@ -3936,6 +3936,32 @@ verification of the real signed `tz.mbn`.
 > pipe/descriptor code run. No regression — `PBL_TZ_BOOT` still reaches the QSEE park
 > `0x86577844`.
 
+#### RESOLVED: the CE-BAM engine is built; SBL1 verifies and loads the real TZ image
+
+`qemu/bam.h` now models the crypto BAM. On a pipe doorbell (`P+0x818`) it walks the
+8-byte descriptor ring from `P+0x81c` between read/write pointers; for the producer
+pipe it streams each DDR buffer into the CE SHA via `crypto_feed_bam()` (crypto.h),
+then advances `P+0x800` so the completion poll `0x0801f726` exits. Pipe reset
+(`P+0x004=1`) clears the ring pointer so each segment re-arms. The CE is still
+programmed by SBL1 via MMIO exactly as traced (`AUTH_SEG_CFG=0x300`, `AUTH_SEG_SIZE`,
+`AUTH_IV`, `GOPROC`) — only the data path moves from the `DATA_IN` FIFO to BAM DMA, so
+the genuine signed `tz.mbn` is hashed with **no bypass**.
+
+Result: the authentic boot runs **63 BAM hash ops** across the whole TZ hash-table,
+verification passes, and SBL1 commits the image — **`0x86500000` now holds the AArch64
+EL3 monitor (`d518d09e msr …`) and `0x86540000` the QSEE body**, both previously zero
+(verified by monitor `xp`). The `boot_config.c:227` crash is gone.
+
+**New cascade past TZ load (each a documented next wall):**
+- `sbl1_mc.c:1462` (Error `0x01000015`): a later DDR/DAL alloc (`0x080470b0`) whose heap
+  the empty CDT never provisions. Stubbed (`PBL_NO_MC_STUB`), same class as the
+  `0x080467a0`/`0x08021f58` DDR skips — DRAM is mapped directly.
+- **`cpr_smem.c:555` (Error `0x3060`)** — current frontier. SBL1's CPR (voltage/Core
+  Power Reduction) init reads from SMEM, which is **not built yet**. SMEM provisioning is
+  the next sub-project (cf. [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]).
+
+Code on branch `qemu-system`; `PBL_CE_TRACE`/`PBL_BAM_TRACE` log the engine.
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is
