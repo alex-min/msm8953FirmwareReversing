@@ -3952,14 +3952,25 @@ verification passes, and SBL1 commits the image — **`0x86500000` now holds the
 EL3 monitor (`d518d09e msr …`) and `0x86540000` the QSEE body**, both previously zero
 (verified by monitor `xp`). The `boot_config.c:227` crash is gone.
 
-**New cascade past TZ load (each a documented next wall):**
+**New cascade past TZ load** (each a hardware subsystem moot for reaching the next boot
+stage, stubbed in the same spirit as the clock-verify/DDR skips — DRAM is mapped, there
+are no real voltage rails — and each individually toggleable):
 - `sbl1_mc.c:1462` (Error `0x01000015`): a later DDR/DAL alloc (`0x080470b0`) whose heap
-  the empty CDT never provisions. Stubbed (`PBL_NO_MC_STUB`), same class as the
-  `0x080467a0`/`0x08021f58` DDR skips — DRAM is mapped directly.
-- **`cpr_smem.c:555` (Error `0x3060`)** — current frontier. SBL1's CPR (voltage/Core
-  Power Reduction) init reads from SMEM, which is **not built yet**. SMEM provisioning is
-  the next sub-project (cf. [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]).
+  the empty CDT never provisions. Stubbed (`PBL_NO_MC_STUB`).
+- `cpr_smem.c:555` (Error `0x3060`): CPR (voltage / Core Power Reduction) rail init, its
+  config table unpopulated. Top-level `cpr_init` (`0x08045fe4`) stubbed (`PBL_NO_CPR_STUB`).
+- **Error `0x3700000d` at `boot_config.c:227`** — current frontier. After TZ, SBL1 loads
+  the next image and the loader `0x804b168` (via wrapper `0x08026580`) returns **13**
+  (`R0=0xd`, confirmed by `-d cpu` dump at `0x08021c02`). It fails at the image-**open**
+  /parse stage — **before** any BAM hashing (the hash-op count stays at 63, TZ only) — so
+  this is an image/partition delivery issue, not a verify failure. Next: identify which
+  image (RPM/devcfg follow QSEE) and why its open returns 13 (partition GUID in
+  `build_emmc.py`, or an ELF/header check). `R07=0x0806c120` (the loader's 4th arg) is the
+  same as the TZ load, so it is the same loader path on a different descriptor.
 
+Progress is verified past TZ load to ~175k SBL1 instructions. SMEM itself is still not
+built (cf. [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]); the CPR
+SMEM read was stubbed over rather than provisioned, so SMEM remains a later sub-project.
 Code on branch `qemu-system`; `PBL_CE_TRACE`/`PBL_BAM_TRACE` log the engine.
 
 ## Harness scope and what "complete" means (2026-12-27)
