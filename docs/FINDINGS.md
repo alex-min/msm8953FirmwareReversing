@@ -3972,21 +3972,24 @@ are no real voltage rails — and each individually toggleable):
     zeroed output block) — the entry count declared in the image's **signed hash segment**.
     `[r4+0x20]` is the **segment count of the loaded ELF**, filled in the image ctx `r4` by
     the loader. The check demands they agree.
-  - **Identification (counts match stock images exactly):** `[sp+0x60]=12` = **TZ's**
-    hashable-segment count (`tz.mbn` has `e_phnum=13` → 12 hash entries). `[r4+0x20]=5` =
-    **keymaster64's** segment count (`keymaster64.mbn` has `PT_LOAD=5`; `rpm`/`devcfg` have
-    2). So the image-2 load is validating **TZ's signed hash table (12) against a 5-segment
-    ELF (keymaster)** — the ELF and the hash metadata come from **different images**. The
-    DDR load slot TZ used (`0x8672c5a0`) at the crash holds a *small* MBN hash header
-    (image_id 4, dest `0x78028`, size `0x19e0`, cert `0x1800`), i.e. the slot was reused for
-    a different, small signed image.
-  - **Leading hypothesis:** a **`build_emmc.py` GUID mis-map** or a **wrong next-image
-    descriptor** — SBL1 is handed keymaster's ELF where it expects (and reads the hash table
-    of) TZ, or it should not be loading keymaster directly after TZ at all (on MSM8953 QSEE,
-    not SBL1, usually loads keymaster). `km`/`devcfg` GUIDs in `build_emmc.py` are documented
-    guesses. Next diagnostic: confirm which partition GUID the loader requests for image-2
-    (add an SDC/partition-lookup trace, or `hbreak 0x0804b71e` and read `r4`,`[r4+0x10]`
-    live — the arch-mismatched gdb needs `x4`/`x13`).
+  - **Image-2 is `keymaster64` (confirmed).** Its hash segment (2nd phdr, flags
+    `0x2200000`) is at **va `0x78000`, fsz `0x1a08`**, matching the MBN hash header left in
+    TZ's reused DDR load slot `0x8672c5a0` at the crash (dest `0x78028`, size `0x19e0`, cert
+    `0x1800`). `[r4+0x20]=5` = keymaster's `PT_LOAD` count (5).
+  - **`[sp+0x60]=12` is TZ's STALE count, not keymaster's.** `12` = TZ's hashable-segment
+    count (`tz.mbn` `e_phnum=13`); keymaster's own hash table has ~7 entries
+    (`code_size 0xe0`/`0x20`), not 12. So the signed-hash-table parser `0x803a3b4` read
+    **leftover TZ hash metadata** — keymaster's hash segment was never delivered into the
+    parse buffer `[r4+0x10]`/`[r4+0x14]`. The ELF loader got keymaster's segments right
+    (`5`), but the hash/cert buffer still pointed at (or still held) TZ's table.
+  - **Leading hypothesis:** keymaster's hash+cert segment is not being read from its
+    partition into the parse buffer (stale TZ data → 12), **or** SBL1 should not be loading
+    keymaster directly after TZ here and the stubbed DDR/CPR state pushed it onto a wrong
+    next-image descriptor (on real MSM8953, QSEE — not SBL1 — pulls keymaster; `km`/`devcfg`
+    GUIDs in `build_emmc.py` are documented guesses). Next diagnostic: confirm the partition
+    GUID the loader requests for image-2 and whether keymaster's hash LBA is read (add an
+    SDC/partition-lookup trace), or `hbreak 0x0804b71e` and read `r4`,`[r4+0x10]` live (the
+    arch-mismatched gdb needs `x4`/`x13`).
 
 Progress is verified past TZ load to ~175k SBL1 instructions. SMEM itself is still not
 built (cf. [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]); the CPR
