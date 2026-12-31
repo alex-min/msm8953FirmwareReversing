@@ -4274,6 +4274,40 @@ populate this registry; they are separate. The registry is built by `registry_in
 > that names the parse routine and the DevCfg nodes it enumerates. Until the registry is
 > populated, QSEE cold-init cannot complete and abl/USB/fastboot stay behind it.
 
+#### Frontier 3 root cause: the device-config blob is a missing SBL1→TZ handoff (2026-12-31)
+
+Traced the whole chain by gdb (x29 unwind at the park) and capstone, and it bottoms out at
+a **null boot-handoff pointer**:
+
+```
+QSEE registry 0x866140f0 empty  ->  park 0x86577844 (no SKIPPARK) / 0x86577330 (SKIPPARK)
+  <- QSEE S-EL1 cold-init 0x865403e4 (called from the S-EL1 entry 0x86540000 with x0=blob):
+       registry_init 0x86577238 = memcpy(0x866140f0, x0=0x865131a8, 0x558)
+  <- 0x865131a8 is a zero buffer, filled by the EL3-monitor populator 0x86500ccc
+       (called at 0x86500210 during monitor cold-init): memcpy(0x865131a8, [0x86513198], 0x558)
+  <- [0x86513198] = 0  (32-bit config-blob pointer; static 0 in the image, and the only code
+       writer is 0x86500d0c, the post-copy self-latch) -> the source is never provided
+```
+
+So the device-config blob (the `0x558`-byte, ≤11-entry table the registry needs, keyed 0/5/9/
+0x15/0x21…) is handed to TZ by **SBL1 at the TZ handoff**; its pointer lands at `[0x86513198]`.
+The direct `PBL_TZ_BOOT` entry sets only PC (x0=0, no handoff), so `[0x86513198]` stays 0 and
+every downstream copy is empty. Verified live: the populator `0x86500ccc` **runs**, but
+`[0x86513198]=0` at that point; `0x865131a8` is all-zero in the image and at runtime.
+
+This is the precise, evidence-backed root of frontier 3, and it is exactly the state the
+"get SBL1 to set up state properly" pivot is about — the config is an SBL1→TZ handoff, not
+something QSEE builds from DevCfg on its own. **Two fixes, by fidelity:**
+- **(a) Authentic:** run SBL1 far enough to build the config and perform the TZ handoff that
+  sets `[0x86513198]`. Blocked today at the SBL1 keymaster-load halt [[Authentic PBL→SBL1 boot]].
+- **(b) Provision:** obtain the real `0x558`-byte config (from a full SBL1 run, or by
+  deriving it from the DevCfg blob the way SBL1 does) and, in `tz_reset`, place it in RAM and
+  seed `[0x86513198]` with its pointer — the same spirit as the SMEM/DevCfg-id/clock-vote
+  seeds, but it needs the real config bytes, which are not yet in hand. The next concrete
+  move is to capture the config a real SBL1 builds (it is assembled before the keymaster
+  halt, like the harvested SMEM), or to find SBL1's config-assembly routine and what DevCfg
+  nodes it reads.
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is
