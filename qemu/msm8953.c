@@ -327,6 +327,11 @@ typedef struct { hwaddr va; uint8_t orig[4]; uint8_t patch[4]; const char *off_e
 static const ArenaStub arena_stubs[] = {
     { 0x080467a0, {0x30,0xb5,0xa1,0xb0}, {0x00,0x20,0x70,0x47}, NULL },
     { 0x08021f58, {0x04,0x48,0x00,0x68}, {0x01,0x20,0x70,0x47}, NULL },
+    /* A later sbl1_mc DDR/DAL step (0x080470b0) allocates a DAL buffer whose heap
+     * the empty CDT never provisions; the alloc returns NULL and it panics with
+     * Error 0x01000015 at sbl1_mc.c:1462. Same class as the 0x080467a0 skip
+     * (DRAM is mapped directly, so the config is moot) -> return success. */
+    { 0x080470b0, {0x2d,0xe9,0xf0,0x43}, {0x00,0x20,0x70,0x47}, "PBL_NO_MC_STUB" },
     /* Force the HLOS (OS) boot path, not the charger/dload USB path. SBL1's
      * charger predicate 0x08027350 (boot reason in {2,4,5,8}) gates two sites
      * with OPPOSITE needs: the image loader (0x08021ba2, for images with
