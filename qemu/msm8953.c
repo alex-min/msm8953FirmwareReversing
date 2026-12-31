@@ -357,8 +357,24 @@ static void synth_smem(void)
     uint32_t ptable[6] = {
         0x9DA5E0A8, 0xAF9EC4E2, 1, 0, 0, 0,
     };
+    /* SMEM global header (struct smem_header): proc_comm[4] (0x40) +
+     * version[32] (0x80) put smem_heap_info at 0x0c0:
+     * { initialized, free_offset, heap_remaining, reserved }. The secure-world
+     * allocator (QSEE cold init, tz 0x865c9800) reads initialized and panics
+     * "Can't initialize heap info" unless it is 1; on real HW SBL1/RPM set it.
+     * free_offset points past the TOC+our ptable; heap_remaining is the rest. */
+    uint32_t smem_hdr[4] = { 1, 0x3000, 0x100000 - 0x3000, 0 };
+    /* SMEM item 0x89: QSEE cold init (tz 0x865b3184) requires it present with
+     * byte[+1]==0 and reads a config word at [+4]. TOC entry + a small data blob. */
+    uint32_t smem_item89_ent[4] = { 1, 0x2920, 0x10, 0 };
+    uint32_t smem_item89[4] = { 0, 0, 0, 0 };
+    cpu_physical_memory_write(SMEM_BASE + 0xc0, smem_hdr, sizeof(smem_hdr));
     cpu_physical_memory_write(SMEM_BASE + 0xd0 + 0x192 * 0x10,
                               smem_heap_ent, sizeof(smem_heap_ent));
+    cpu_physical_memory_write(SMEM_BASE + 0xd0 + 0x89 * 0x10,
+                              smem_item89_ent, sizeof(smem_item89_ent));
+    cpu_physical_memory_write(SMEM_BASE + 0x2920, smem_item89,
+                              sizeof(smem_item89));
     cpu_physical_memory_write(SMEM_BASE + SMEM_PTABLE_OFF, ptable,
                               sizeof(ptable));
 }
@@ -612,6 +628,10 @@ static void tz_reset(void *opaque)
     }
     load_elf64_segments(tz_path, &entry);
 
+    /* QSEE's cold-init allocator validates the SMEM heap header, so provision
+     * it for every TZ boot (not only the abl handoff). */
+    synth_smem();
+
     if (getenv("PBL_TZ_SKIPPARK")) {
         tz_skip_registry_park();
     }
@@ -626,7 +646,6 @@ static void tz_reset(void *opaque)
             tz_qsee_park = strtoull(park, NULL, 0);
         }
         tz_abl_entry = load_elf32_segments(abl);
-        synth_smem();
         tz_skip_registry_park();
         tz_handoff_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, tz_handoff_tick,
                                         NULL);
