@@ -115,10 +115,8 @@ static uint32_t mmio_raw(Msm8953Mmio *s, uint32_t addr)
                             GUINT_TO_POINTER(addr)));
 }
 
-static uint64_t msm8953_mmio_read(void *opaque, hwaddr off, unsigned size)
+static uint32_t msm8953_read32(Msm8953Mmio *s, uint32_t a)
 {
-    Msm8953Mmio *s = opaque;
-    uint32_t a = (uint32_t)off;
     uint32_t v = mmio_raw(s, a);
 
     if (getenv("PBL_USB_TRACE") &&
@@ -128,12 +126,12 @@ static uint64_t msm8953_mmio_read(void *opaque, hwaddr off, unsigned size)
     }
 
     for (size_t i = 0; i < ARRAY_SIZE(stub_or); i++) {
-        if (stub_or[i].addr == off) {
+        if (stub_or[i].addr == a) {
             v |= stub_or[i].mask;
         }
     }
     for (size_t i = 0; i < ARRAY_SIZE(stub_and); i++) {
-        if (stub_and[i].addr == off) {
+        if (stub_and[i].addr == a) {
             v &= ~stub_and[i].mask;
         }
     }
@@ -166,22 +164,60 @@ static uint64_t msm8953_mmio_read(void *opaque, hwaddr off, unsigned size)
     return v;
 }
 
+/* Read dispatcher: TZ (AArch64) issues 64-bit MMIO loads, so compose two
+ * 32-bit register reads for size 8; the register model is 32-bit throughout. */
+static uint64_t msm8953_mmio_read(void *opaque, hwaddr off, unsigned size)
+{
+    Msm8953Mmio *s = opaque;
+    uint32_t a = (uint32_t)off;
+
+    if (size == 8) {
+        return (uint64_t)msm8953_read32(s, a) |
+               ((uint64_t)msm8953_read32(s, a + 4) << 32);
+    }
+    return msm8953_read32(s, a);
+}
+
+static void msm8953_write32(Msm8953Mmio *s, uint32_t wa, uint32_t val)
+{
+    if (getenv("PBL_UARTDM_TRACE") && (wa & 0xfff) == 0xa8) {
+        fprintf(stderr, "[UARTDM-CR] base=0x%08x <- 0x%08x\n",
+                wa & ~0xfffu, val);
+    }
+    if (getenv("PBL_USB_TRACE") &&
+        ((wa >= 0x07000000 && wa < 0x07200000) ||
+         (wa >= 0x00079000 && wa < 0x0007a000))) {
+        fprintf(stderr, "[USB] wr 0x%08x <- 0x%08x\n", wa, val);
+    }
+    g_hash_table_insert(s->store, GUINT_TO_POINTER(wa), GUINT_TO_POINTER(val));
+
+    /* APCS command/acknowledge handshake (TZ cold-init FSM at 0x865017ec,
+     * reproduced from harness/tz_lift.py _on_apcs_cmd). The FSM writes a command
+     * code to the command register 0x0b1c0850 and then polls, in two ack-status
+     * words 0x0b1c0858 and 0x0b1c08b0, the bit log2(cmd); one step waits for a
+     * bit to clear, so a new command must drop the previous ack. The faithful
+     * model is a latch: a write to the command register sets both status words
+     * to the written value. Without it TZ spins at 0x86501854. */
+    if (wa == 0x0b1c0850) {
+        g_hash_table_insert(s->store, GUINT_TO_POINTER(0x0b1c0858u),
+                            GUINT_TO_POINTER(val));
+        g_hash_table_insert(s->store, GUINT_TO_POINTER(0x0b1c08b0u),
+                            GUINT_TO_POINTER(val));
+    }
+}
+
 static void msm8953_mmio_write(void *opaque, hwaddr off, uint64_t val,
                                unsigned size)
 {
     Msm8953Mmio *s = opaque;
     uint32_t wa = (uint32_t)off;
-    if (getenv("PBL_UARTDM_TRACE") && (wa & 0xfff) == 0xa8) {
-        fprintf(stderr, "[UARTDM-CR] base=0x%08x <- 0x%08x\n",
-                wa & ~0xfffu, (uint32_t)val);
+
+    if (size == 8) {
+        msm8953_write32(s, wa, (uint32_t)val);
+        msm8953_write32(s, wa + 4, (uint32_t)(val >> 32));
+        return;
     }
-    if (getenv("PBL_USB_TRACE") &&
-        ((wa >= 0x07000000 && wa < 0x07200000) ||
-         (wa >= 0x00079000 && wa < 0x0007a000))) {
-        fprintf(stderr, "[USB] wr 0x%08x <- 0x%08x\n", wa, (uint32_t)val);
-    }
-    g_hash_table_insert(s->store, GUINT_TO_POINTER((uint32_t)off),
-                        GUINT_TO_POINTER((uint32_t)val));
+    msm8953_write32(s, wa, (uint32_t)val);
 }
 
 static const MemoryRegionOps msm8953_mmio_ops = {
@@ -189,7 +225,7 @@ static const MemoryRegionOps msm8953_mmio_ops = {
     .write = msm8953_mmio_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 1,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,
 };
 
 static void msm8953_ram(const char *name, hwaddr base, uint64_t size)
@@ -418,15 +454,21 @@ static void msm8953_init(MachineState *machine)
                              rom, 0, ROM_SIZE);
     memory_region_add_subregion(sysmem, ROM_ALIAS, rom_alias);
 
+    /* The BootROM is only needed to run the PBL from reset. TZ-at-EL3
+     * (PBL_TZ_BOOT) and abl direct-boot (PBL_ABL_BOOT) load their own image and
+     * set the reset PC, so a missing -bios is not fatal for them. */
     if (!machine->firmware) {
-        error_report("no BootROM: pass -bios dumps/msm8953.bootrom.bin");
-        exit(1);
+        if (!getenv("PBL_TZ_BOOT") && !getenv("PBL_ABL_BOOT")) {
+            error_report("no BootROM: pass -bios dumps/msm8953.bootrom.bin");
+            exit(1);
+        }
+        warn_report("no BootROM (-bios); PBL reset vector will read 0");
     }
     /* Load the BootROM ourselves (rather than load_image_mr, which copies the
      * blob in at reset -- after this init -- so an init-time patch would be
      * overwritten). Reading the file here lets us patch it before the region
      * is filled; a ROM region keeps its contents across reset. */
-    {
+    if (machine->firmware) {
         gchar *data = NULL;
         gsize len = 0;
         GError *err = NULL;
@@ -537,7 +579,11 @@ static void msm8953_machine_init(MachineClass *mc)
 {
     mc->desc = "Qualcomm MSM8953 PBL/SBL1 bring-up board";
     mc->init = msm8953_init;
-    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a7");
+    /* cortex-a53: the real MSM8953 core. It runs both AArch64 (so TZ executes
+     * at EL3, the real secure monitor) and AArch32 (PBL/SBL1/abl). EL3 is on by
+     * default, so the CPU resets into EL3 -- AArch64 for TZ, or dropped to
+     * AArch32 by the boot-mode reset handlers below. */
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a53");
     mc->ignore_memory_transaction_failures = true;
     mc->min_cpus = 1;
     mc->max_cpus = 1;

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Build qemu-system-arm with the custom MSM8953 machine (qemu/msm8953.c).
+# Build qemu-system-aarch64 with the custom MSM8953 machine (qemu/msm8953.c).
 #
-# The QEMU source tree lives outside the repo (it is large and not ours);
-# this copies our machine file in, registers it idempotently, and builds only
-# the arm-softmmu target. Re-run after editing qemu/msm8953.c.
+# The MSM8953 core is a cortex-a53, which runs both AArch64 (so TZ executes at
+# EL3, the real secure monitor) and AArch32 (PBL/SBL1/abl). That needs the
+# aarch64-softmmu target (qemu-system-arm has no 64-bit CPU). The QEMU source
+# tree lives outside the repo; this copies our machine file in, registers it
+# idempotently, and builds the aarch64-softmmu target. Re-run after editing
+# qemu/msm8953.c.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 QEMU_SRC="${QEMU_SRC:-$HOME/.local/src/qemu}"
-BUILD="$QEMU_SRC/build-msm8953"
+BUILD="$QEMU_SRC/build-msm8953-a64"
 
 [ -d "$QEMU_SRC/hw/arm" ] || { echo "QEMU source not at $QEMU_SRC (set QEMU_SRC)"; exit 2; }
 
@@ -42,12 +45,12 @@ if [ ! -f "$BUILD/build.ninja" ]; then
   mkdir -p "$BUILD"
   ( cd "$BUILD" && ../configure \
       --python="$PYTHON" \
-      --target-list=arm-softmmu \
+      --target-list=aarch64-softmmu \
       --disable-docs --disable-gtk --disable-sdl --disable-vnc \
       --disable-tools --disable-guest-agent --disable-slirp \
       --audio-drv-list= )
 fi
 
-ninja -C "$BUILD" qemu-system-arm
+ninja -C "$BUILD" qemu-system-aarch64
 echo
-echo "built: $BUILD/qemu-system-arm"
+echo "built: $BUILD/qemu-system-aarch64"
