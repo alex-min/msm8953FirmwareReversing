@@ -4207,12 +4207,28 @@ to `~0x86547128`**; with `PBL_NO_DEVCFG_ID=1` it still dies at `0x86540530`. `0x
 sits in the MMIO catch-all (hash-backed store in `Msm8953Mmio`), so the seed persists for
 QSEE's read.
 
-**New frontier — a clock-lock poll.** `~0x86547128` is a bounded poll (`0x86547114`): it
-reads GCC register **`0x01813000`** (bit0) and `0x01813004` (bit31) — GCC base `0x01800000`
-+ `0x13000` — and the caller spins while neither bit is set. The MMIO catch-all returns 0,
-so the lock never appears. **Next:** identify the `0x01813000` clock/PLL (via
-`../linux/drivers/clk/qcom/gcc-msm8953.c`, offset `0x13000`) and model its status bit as
-locked in `msm8953_mmio_read` (same spirit as the PBL `pbl/clocks.py` model), then re-sample.
+**Frontier 2 (fixed) — the prng clock vote.** `~0x86547128` is a bounded poll (`0x86547114`)
+whose caller (`0x86547158`) spins **while** it returns 0; it returns 0 while bit31 (CLK_OFF)
+of `0x01813004` is set. `0x01813004` is `gcc_prng_ahb_clk` (`gcc-msm8953.c`, halt `0x13004`),
+a `BRANCH_HALT_VOTED` branch voted via APCS_CLOCK_BRANCH_ENA_VOTE `0x01845004` bit8 — already
+in the machine's `gcc_branch[]` model. Live, `[0x01845004]=0`: the vote was never cast,
+because it is normally set by the pre-TZ apps boot (SBL1), which the TZ-boot path does not
+run. **Fix (verified A/B):** `tz_reset` seeds `0x01845004 = 0x100` (bit8); the existing model
+then reports `0x13004` CLK_OFF clear and the poll exits. `PBL_NO_CLKVOTE` leaves it unset.
+With the seed QSEE advances from `0x86547134` to `0x86577330`; without it, still `0x86547134`.
+
+**Frontier 3 (open) — the `0x866140f0` registry is still empty.** `0x86577330` (`b .`) is a
+fatal assert in `0x865772e0`: it calls the registry lookup `0x86577800(key)` and parks if
+the key is not found (`lookup == count`, or `-1`). Live at the first call: `key=0`,
+**registry count `[0x866140fc]=0`** — the registry is still unbuilt, so lookup(0) over an
+empty table "not found" → park. So the DevCfg blob registration (frontier 1) did **not**
+populate this registry; they are separate. The registry is built by `registry_init`
+(`0x86577238`, `memcpy(0x866140f0, blob, 0x558)`) called from `0x86540440`, whose blob is the
+arg of the config-section handler `0x865403e0` — which (per the 2026-12-31 correction above)
+is **never dispatched**. **Next:** find what dispatches `0x865403e0` (the config parser that
+walks the now-registered DevCfg blob and calls section handlers) and why it has not run, or
+run before this lookup; the static source table is at `[0x865e5160] = 0x865e5bf0` (the
+`0x558`-byte, ≤11-entry config the registry should hold).
 
 ## Harness scope and what "complete" means (2026-12-27)
 

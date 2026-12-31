@@ -737,6 +737,19 @@ static void tz_reset(void *opaque)
         cpu_physical_memory_write(0x0194d000, &cfg_id, sizeof(cfg_id));
     }
 
+    /*
+     * Provision the apps-side clock votes SBL1 leaves before TZ. QSEE cold-init
+     * polls gcc_prng_ahb_clk (CBCR 0x01813004) to be ON (0x86547114), but that
+     * is a BRANCH_HALT_VOTED clock whose vote lives in APCS_CLOCK_BRANCH_ENA_VOTE
+     * (0x01845004 bit8) -- normally set by SBL1, which the TZ-boot path does not
+     * run. Seed the vote so the existing gcc_branch model reports CLK_OFF clear.
+     * (PBL_NO_CLKVOTE leaves it unset.)
+     */
+    if (!getenv("PBL_NO_CLKVOTE")) {
+        uint32_t vote = 0x00000100;  /* bit8: gcc_prng_ahb_clk */
+        cpu_physical_memory_write(0x01845004, &vote, sizeof(vote));
+    }
+
     if (getenv("PBL_TZ_SKIPPARK")) {
         tz_skip_registry_park();
     }
