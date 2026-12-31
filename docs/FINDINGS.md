@@ -4092,8 +4092,26 @@ real `0xa/0x125/0x10000` header). So this park is **not** gated on the SMEM item
 dump improves — it is the earlier **registry** park (`0x86577814`→`0x86577844` region;
 the lookup over `0x866140fc`). The real SMEM is now correct infrastructure for *after* that
 park; the immediate QSEE blocker is the registry, a separate provisioning step.
-**Next:** disasm tz `0x86577800`-`0x86577850` (AArch64) to see what the registry park tests
-and where `0x86614xxx` is populated (QSEE builds it from config, or RPM supplies it).
+
+**Registry park decoded (tz `0x86577800`, AArch64).** It is a lookup over a table at
+`0x866140f0`:
+```
+0x86577800  adrp x10,0x86614000; add x10,#0xf0   ; x10 = 0x866140f0
+0x86577808  ldr  w9,[x10,#0xc]                    ; w9 = entry count @0x866140fc
+0x8657780c  cmp  w9,#0xb ; ccmp w9,#0,#4,ls
+0x86577814  b.eq 0x86577844                        ; count==0 -> PARK (b . at 0x86577844)
+0x8657781c  add  x10,x10,#0x18                      ; first entry @0x86614108
+0x86577820  ldr  w12,[x10] ; cmp w12,w0 ; b.eq found ; x8++; x10+=0x78; cmp w8,w9; b.lo loop
+```
+Live, `[0x866140fc]` reads **`0xea000078`** (garbage — fresh DDR would be 0, so this is
+stale TZ-image data at `0x86614000` that QSEE is meant to overwrite in an earlier cold-init
+step that has not run). With a garbage count the loop at `0x86577820` walks `~0xea000078`
+entries of stride `0x78` off into unmapped memory — the effective hang seen as
+`PC=0x86577820`. `PBL_TZ_SKIPPARK` (NOP the `b.eq` at `0x86577814`) is irrelevant here: the
+count is non-zero so that `b.eq` is not taken anyway. **Real next step:** find which QSEE
+cold-init step builds the `0x86614000` registry (count `+0xfc`, `0x78`-stride entries from
+`+0x108`) and why it is skipped — a QSEE-internal cold-init ordering dependency, now that
+real SMEM is in place.
 
 ## Harness scope and what "complete" means (2026-12-27)
 
