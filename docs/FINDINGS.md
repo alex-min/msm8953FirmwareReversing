@@ -3809,8 +3809,9 @@ CE-BAM wall.** `0x08022ce8` is SBL1's **crash/panic handler** (it bumps a counte
 `snprintf 0x08005478` + print `0x08023b50`, runs crash handlers, then resets via the
 `0x2244bc` stub — clear GCC `0x01814000`, halt). So reaching `0x2244dc` means **SBL1
 panicked**, and the panic is the **same `Error code 37000006 at boot_config.c Line
-227`** documented in [[CDT wall resolved; Image Load fails at TZ hash-verify (CE-BAM
-unmodelled) (2026-12-30)]] — code `6` from the image loader, not a boot-config bug.
+227`** documented in
+[[CDT wall resolved; Image Load fails at TZ hash-verify (CE-BAM unmodelled) (2026-12-30)]]
+— code `6` from the image loader, not a boot-config bug.
 
 The chain was verified present in the authentic QEMU trace: `0x08021bf8`
 (`boot_config.c:227`) → image loader **`0x0804b168`** → `0x0804b2d8` (open/verify) →
