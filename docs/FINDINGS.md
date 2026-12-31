@@ -4053,10 +4053,47 @@ are no real voltage rails — and each individually toggleable):
 > write site to read the actual dest address SBL1 computes (0 vs a relocated base), and
 > find where the load base/region comes from (descriptor field vs SMEM).
 
-Progress is verified past TZ load to ~175k SBL1 instructions. SMEM itself is still not
-built (cf. [[Progress: SMEM provisioning unblocks the cascade, stage by stage]]); the CPR
-SMEM read was stubbed over rather than provisioned, so SMEM remains a later sub-project.
+Progress is verified past TZ load to ~175k SBL1 instructions.
 Code on branch `qemu-system`; `PBL_CE_TRACE`/`PBL_BAM_TRACE` log the engine.
+
+#### Ground-truth SMEM harvested from the real SBL1 run (2026-12-31)
+
+A key by-product of the authentic boot: **SBL1 populates SMEM at `0x86300000` *before*
+it halts on keymaster**, so the real device SMEM can be read straight out of the running
+machine — the dump the [[Progress: SMEM provisioning unblocks the cascade, stage by
+stage]] note said would de-risk QSEE cold-init. At the keymaster halt the SMEM heap header
+(`+0xc0`) reads `initialized=1, free_offset=0x5d18, heap_remaining=0x282e8` (a `0x2e000`
+heap — **not** synth_smem's `{0x3000, 0xfd000}`), and the TOC (`+0xd0`, `0x10`-byte entries
+`{allocated, offset, size, aux}`) holds **18 real allocated items**:
+
+| id | off | size | note |
+|----|-----|------|------|
+| 0x000 | 0x0 | 0x40 | proc_comm |
+| 0x001 | 0xc0 | 0x10 | heap_info |
+| 0x002 | 0xd0 | 0x2000 | allocation TOC |
+| 0x003 | 0x40 | 0x80 | version |
+| 0x004–0x008 | … | small | boot info |
+| 0x087/0x088 | … | 0x8/0x18 | |
+| 0x089 | 0x5478 | 0x68 | **socinfo** — real bytes `0a 00 00 00 25 01 00 00 00 00 01 00` + ASCII `"8953A-JAASANAZA-4000"` (synth_smem had zeros) |
+| 0x192 | 0x5500 | 0x818 | **RAM partition table** — real magics `0x9DA5E0A8`/`0xAF9EC4E2`, 3 parts (synth_smem faked it) |
+| 0x193/0x194 | … | 0x8/0x2000 | |
+| 0x1a3/0x1a4 | … | 0x10/0x298 | |
+| 0x1d5 | 0x2470 | 0x1000 | |
+
+Harvested to **`dumps/sbl1_smem.bin`** (24 KiB, device-derived → gitignored) via
+`harness/dump_sbl1_smem.py` (reads `0x86300000..+0x6000` with monitor `xp`; `pmemsave`
+mangles the file-path arg in this QEMU build). `qemu/msm8953.c` `synth_smem()` now **loads
+that file at `SMEM_BASE` when present** (env `PBL_SMEM` to override the path,
+`PBL_NO_REAL_SMEM` to force the synthesis), so the `PBL_TZ_BOOT` path feeds QSEE real SMEM.
+
+**A/B result (`PBL_TZ_BOOT PBL_TZ_SKIPPARK`, real vs `PBL_NO_REAL_SMEM`):** QSEE cold-init
+parks at the **same** VA `0x86577820` either way (load verified live: item 0x89 shows the
+real `0xa/0x125/0x10000` header). So this park is **not** gated on the SMEM items the real
+dump improves — it is the earlier **registry** park (`0x86577814`→`0x86577844` region;
+the lookup over `0x866140fc`). The real SMEM is now correct infrastructure for *after* that
+park; the immediate QSEE blocker is the registry, a separate provisioning step.
+**Next:** disasm tz `0x86577800`-`0x86577850` (AArch64) to see what the registry park tests
+and where `0x86614xxx` is populated (QSEE builds it from config, or RPM supplies it).
 
 ## Harness scope and what "complete" means (2026-12-27)
 

@@ -408,6 +408,27 @@ static char abl_image_path[1024];
  */
 static void synth_smem(void)
 {
+    /* Prefer ground-truth SMEM harvested from a real SBL1 run (it populates
+     * SMEM at 0x86300000 before it halts loading keymaster): item 0x89 carries
+     * the real socinfo string "8953A-JAASANAZA-4000", item 0x192 the real RAM
+     * partition table, etc. -- all of which the synthesis below only guesses.
+     * Dump it with  harness/dump_sbl1_smem.py (xp over the monitor), path
+     * overridable via PBL_SMEM, PBL_NO_REAL_SMEM to force the synthesis below.
+     * Device-derived, so gitignored like the .mbn. */
+    {
+        const char *smem_path = getenv("PBL_SMEM");
+        char *blob = NULL; gsize blob_len = 0;
+        if (!smem_path) {
+            smem_path = "dumps/sbl1_smem.bin";
+        }
+        if (!getenv("PBL_NO_REAL_SMEM") &&
+            g_file_get_contents(smem_path, &blob, &blob_len, NULL)) {
+            cpu_physical_memory_write(SMEM_BASE, blob, blob_len);
+            g_free(blob);
+            return;
+        }
+    }
+
     uint32_t smem_heap_ent[4] = { 1, SMEM_PTABLE_OFF, 0x918, 0 };
     uint32_t ptable[6] = {
         0x9DA5E0A8, 0xAF9EC4E2, 1, 0, 0, 0,
