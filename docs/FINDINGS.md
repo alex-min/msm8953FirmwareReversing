@@ -3803,29 +3803,41 @@ region is a PT_LOAD segment). The stub at `0x2244bc` calls back into SBL1
 > **not** load TZ or build SMEM — this is an early exit, not the full SBL1 boot. So
 > the authentic path does not yet set up the state TZ needs.
 
-**Why it diverges (traced):** the authentic and direct (`PBL_SBL1_BOOT`) paths run
-*identically* for 989 instructions, then diverge at **`0x0800d544`** — a clock
-bring-up routine (`0x0800d044`) that reads a clock's CMD/mode register and tests
-**bit 0x100000**. On the authentic path the PBL has already configured the PLLs, so
-`gpll0` (`0x01821000`, an alpha-PLL in `gcc_pll[]`) reads back with bit20 set and
-SBL1 takes the "already configured" branch (r0=1 at `0x0800d546`); the direct path
-(clocks zero) takes the "configure" branch, prints `SBL1, Start`, and dies later at
-`sbl1_mc.c:355` (DDR). Both ultimately reach the `0x2244dc` handoff stub via the
-boot-mode dispatch at `0x08022da0` (charger predicate `0x08027350` → `0x08022dc4` →
-`0x080082ce` → `bx 0x2244bc`).
+**Root cause (traced): the authentic path reaches TZ Image Load and hits the known
+CE-BAM wall.** `0x08022ce8` is SBL1's **crash/panic handler** (it bumps a counter at
+`[err_state+8]`, `>3` → infinite `b .` at `0x08022dc2`, logs on first crash via
+`snprintf 0x08005478` + print `0x08023b50`, runs crash handlers, then resets via the
+`0x2244bc` stub — clear GCC `0x01814000`, halt). So reaching `0x2244dc` means **SBL1
+panicked**, and the panic is the **same `Error code 37000006 at boot_config.c Line
+227`** documented in [[CDT wall resolved; Image Load fails at TZ hash-verify (CE-BAM
+unmodelled) (2026-12-30)]] — code `6` from the image loader, not a boot-config bug.
 
-> [!warning]
-> A first guess — that SBL1 times out polling the PLL STATUS register (`PLL+0x24`,
-> bits 0x20000/0x40000000) because the clock model only sets lock bits on the mode
-> register — was tested (model `gcc_pll[i]+0x24` as locked) and **had no effect**
-> (identical instruction count, same halt), so it was reverted. The halt is reached
-> through the boot-mode dispatch regardless of the clock-poll outcome; the real
-> trigger of the early exit is still open. Next: decompile `0x8041d2c` (what the
-> handoff stub actually does) and the dispatch at `0x08022da0` (why it routes to the
-> halt stub rather than image load), and check whether SBL1 at secure-EL1 (vs the
-> real EL3) mis-reads a secure/boot-config register early.
+The chain was verified present in the authentic QEMU trace: `0x08021bf8`
+(`boot_config.c:227`) → image loader **`0x0804b168`** → `0x0804b2d8` (open/verify) →
+`0x0804b5c4` (hash+cert parser) → `0x0804ba7c` (hash-table verify) → `0x0804b96c`
+(hash driver) → `0x0800c4a8` (init-check, returns 1) → **`0x0800afc0`** (crypto-engine
+init) → **`0x0801f1bc`** (BAM open) — all hit. So the authentic QEMU PBL→SBL1 boot
+reaches the **TZ image hash-verify** and fails exactly where the Unicorn harness did:
+the **CE-BAM DMA engine at `0x00704000` is unmodelled in the QEMU machine**, so
+`0x0800afc0` returns fail, no bytes are hashed, verify returns 6, and SBL1 panics and
+resets. (`qemu/crypto.h` models only the PIO/FIFO-fed CE at `0x0073a000`; SBL1 streams
+the image to SHA-256 over BAM DMA.)
 
-Status lives here and in [[Next steps]]; the code is on branch `qemu-system`.
+> [!note]
+> This is a **much better position than an early crash**: the authentic path is at the
+> same milestone as the prior best work — loading and verifying the real signed
+> `tz.mbn`. Why `0x86500000`/SMEM read zero at the halt: TZ is loaded to DDR
+> `0x8672c5a0` for verification, which fails, so it is never committed to its final
+> address, and SBL1 panics before building SMEM. No UART console output appears on this
+> path (unlike the Unicorn harness which taps its own console) — a separate minor gap.
+
+**Next (the gate to everything downstream): model the CE-BAM** (BAM pipe registers at
+`0x00704000`, descriptor-ring fetch/consume, hand-off into the existing CE SHA model
+at `0x0073a000`) in the QEMU machine — the SBL1 analogue of the PBL crypto model, a
+multi-step sub-project. With it, TZ segment-hash verify passes (the data and the hashes
+in `tz.mbn` are genuine, so no bypass), SBL1 commits TZ to `0x86500000`, continues into
+SMEM setup + the remaining image loads, and finally hands off to TZ. Status also in
+[[Next steps]]; code on branch `qemu-system`.
 
 ## Harness scope and what "complete" means (2026-12-27)
 
