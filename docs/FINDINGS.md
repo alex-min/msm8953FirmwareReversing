@@ -4129,6 +4129,29 @@ through `[+0x78/0x88/0x98]`), `+0x718` (`0x60`-stride table), `+0xd18`/`+0xd28`.
 skipped) and find its caller in the QSEE cold-init chain; `0x8658a994` is the init/copy
 primitive.
 
+**Registry dependency chain traced to QSEE's config parser.** Full chain:
+- Lookup park `0x86577800` hangs because the `+0xf0` registry count is garbage (unbuilt).
+- The registry is built by **`registry_init` at `0x86577238`**:
+  `mov x8,x0; cbz x8,ret; memcpy(0x866140f0, x0, 0x558)` via `0x8658a994` — i.e. it copies
+  a **`0x558`-byte config blob** from its arg into the registry, and **does nothing if the
+  arg is 0**.
+- Its sole caller is the QSEE init function entered at **`0x865403e0`**: it takes the
+  config blob as **its own first arg `x0`** (`x24=x0` at `0x8654041c`), bails immediately if
+  `x0==0` (`cbz x24,0x86540488` at `0x86540428`), else runs `0x86577180` then
+  `registry_init` then more setup (`0x865773bc`, …). So the registry is only built when this
+  function is handed a non-null `0x558`-byte config blob.
+- `0x865403e0` has **no direct `bl` callers** — it is an **indirect-dispatch target** (a
+  QSEE config-section handler the config parser invokes with the section data in `x0`).
+
+So the real dependency is QSEE's **config/devcfg parse**: if it never dispatches
+`0x865403e0`, or dispatches it with `x0=0`, the registry stays garbage and cold-init later
+hangs in the lookup. The machine already loads `devcfg.mbn` at `0x866e6000` (TZ-boot path);
+the open question is whether QSEE's parser consumes it and produces this `0x558` blob.
+**Next (needs dynamic QSEE tracing):** patch a spin at DDR `0x865403e0` after TZ loads (a
+`cpu_physical_memory_write` like `tz_skip_registry_park`, since the AArch32 arena spin-stub
+does not reach AArch64 QSEE code) and read `x0` — is the config-setup handler called at
+all, and with what blob — then walk up the config parser from there.
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is
