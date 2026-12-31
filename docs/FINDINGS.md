@@ -4248,6 +4248,31 @@ populate this registry; they are separate. The registry is built by `registry_in
 > `0x866140f0+index*0x78` entry slots) to find the adder** — linear capstone scans stop on
 > data and miss computed-offset stores. That adder, and the DevCfg-node enumeration that
 > feeds it, is the core of frontier 3.
+>
+> More (2026-12-31, tooling limits reached): REA opened `tz.mbn` under **Hopper**, whose
+> `xrefs` to `0x866140f0` / `0x865131a8` return empty — it does not resolve the `adrp`+`add`
+> computed data refs. QEMU gdbstub **hardware watchpoints do not fire** on this target, and
+> the registry is in **DDR** (not the MMIO catch-all), so the `msm8953_mmio_*` trace hooks do
+> not see its writes either. A raw-image search finds **no stored 8-byte function pointer** to
+> the handlers (`0x865403e0`, `0x8654026c`, `0x8657751c`), so they are reached by direct
+> `bl`/computed branches, not a dispatch table. Confirmed **without `PBL_TZ_SKIPPARK`** the
+> run parks at `0x86577844` — the empty-registry park *inside* the lookup — i.e. the registry
+> is empty at the **very first** lookup (key 0, from `0x8657751c`), so the populator never
+> runs before it is needed, even with DevCfg registered. `SKIPPARK` only moves the symptom to
+> `0x86577330`.
+>
+> **Strategic read.** The DevCfg config-id and clock-vote seeds provision *hardware/boot*
+> state SBL1 would have left. But the `0x866140f0` registry is **QSEE-internal** config that
+> QSEE itself builds during cold-init by parsing DevCfg nodes; that parse is not being reached
+> in the direct `PBL_TZ_BOOT` entry. Two ways forward, in order of fidelity: (a) **the
+> authentic path** — the user's "get SBL1 to set up state" directive: run real SBL1 so it
+> drives QSEE init through its normal SMC/boot sequence (the stage that builds this registry),
+> rather than entering QSEE cold cold; blocked today at the SBL1 keymaster-load halt
+> [[Authentic PBL→SBL1 boot]]. (b) **instrument to find the populator** — add an env-gated
+> QEMU hook that logs writes into `0x86614108..+0x558` (needs a TCG mem-write watch or a
+> temporary IO overlay of the page, since it is RAM), run cold-init, and read the writer PC;
+> that names the parse routine and the DevCfg nodes it enumerates. Until the registry is
+> populated, QSEE cold-init cannot complete and abl/USB/fastboot stay behind it.
 
 ## Harness scope and what "complete" means (2026-12-27)
 
