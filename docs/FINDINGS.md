@@ -4182,6 +4182,38 @@ all, and with what blob — then walk up the config parser from there.
 >   whether that base points at `0x866e6000`; if not, provision it. This is the true QSEE
 >   cold-init frontier (the registry and the handoff both sit behind it).
 
+#### Root cause + verified fix: the DevCfg config-id register `0x0194d000` (2026-12-31)
+
+Tracing `0x865baaf0 → 0x8655ad18 → 0x8655a960(1) → 0x8655b264 → 0x8655b130` by gdb and
+capstone found the exact gate. `0x8655b130` registers the DevCfg blob handle at
+`[0x86612988]` **only if** the static descriptor entry's version (`[0x865fdd38]` = `0x200b`,
+handle `0x865e5160`) equals a **variant-selector halfword at `[0x866129a2]`**. That selector
+is (re)loaded at the start of `0x8655b264` by `0x8655b23c`, which is
+`memcpy(0x866129a0, 0x0194d000, 4)` (`0x86505000` is a bounded memcpy) — so QSEE reads its
+DevCfg config-id from **physical `0x0194d000`**, and `[0x866129a2]` is that word's high
+halfword. SBL1 normally stashes the id there; the TZ-boot path has no SBL1, so `0x0194d000`
+reads 0 → selector 0 ≠ `0x200b` → blob never registers → `/dev/icbcfg/boot` absent → the
+fatal `0x86540530`.
+
+Confirmed live: at the park `[0x866129a2]=0`, `[0x86612988]=0`, descriptor `[0x865fdd38]=
+0x200b handle 0x865e5160`. Setting `[0x866129a2]=0x200b` just after the memcpy makes
+`0x8655b130` store `handle1=0x865e5160` — the blob registers.
+
+**Fix (verified A/B):** `msm8953.c` `tz_reset` now seeds `0x0194d000 = 0x200b0000`
+(high halfword `0x200b`, the firmware's own DevCfg version, matching the static descriptor
+and the blob magic at `0x866e6000`) after loading `devcfg.mbn`; `PBL_NO_DEVCFG_ID` leaves it
+0. Free-run `PBL_TZ_BOOT PBL_TZ_SKIPPARK`: **with the seed QSEE advances past `0x86540530`
+to `~0x86547128`**; with `PBL_NO_DEVCFG_ID=1` it still dies at `0x86540530`. `0x0194d000`
+sits in the MMIO catch-all (hash-backed store in `Msm8953Mmio`), so the seed persists for
+QSEE's read.
+
+**New frontier — a clock-lock poll.** `~0x86547128` is a bounded poll (`0x86547114`): it
+reads GCC register **`0x01813000`** (bit0) and `0x01813004` (bit31) — GCC base `0x01800000`
++ `0x13000` — and the caller spins while neither bit is set. The MMIO catch-all returns 0,
+so the lock never appears. **Next:** identify the `0x01813000` clock/PLL (via
+`../linux/drivers/clk/qcom/gcc-msm8953.c`, offset `0x13000`) and model its status bit as
+locked in `msm8953_mmio_read` (same spirit as the PBL `pbl/clocks.py` model), then re-sample.
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is

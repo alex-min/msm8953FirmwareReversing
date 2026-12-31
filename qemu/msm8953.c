@@ -721,6 +721,22 @@ static void tz_reset(void *opaque)
         }
     }
 
+    /*
+     * QSEE selects its DevCfg variant by comparing the descriptor version
+     * (0x200b, baked into tz.mbn and the blob magic at 0x866e6000) against a
+     * config-id word it reads from phys 0x0194d000 (devcfg_init -> 0x8655b23c
+     * memcpy(0x866129a0, 0x0194d000, 4); the high halfword lands at the compared
+     * [0x866129a2]). SBL1 normally stashes that id there; in the TZ-boot path
+     * nothing does, so it reads 0 and the DevCfg blob never registers -- QSEE
+     * then dies in its first memory-region init when /dev/icbcfg/boot is absent.
+     * Seed the high halfword with the firmware's own version so registration
+     * succeeds. (PBL_NO_DEVCFG_ID leaves it 0 for the A/B that proved this.)
+     */
+    if (!getenv("PBL_NO_DEVCFG") && !getenv("PBL_NO_DEVCFG_ID")) {
+        uint32_t cfg_id = 0x200b0000;  /* [0x866129a2] = 0x200b */
+        cpu_physical_memory_write(0x0194d000, &cfg_id, sizeof(cfg_id));
+    }
+
     if (getenv("PBL_TZ_SKIPPARK")) {
         tz_skip_registry_park();
     }
