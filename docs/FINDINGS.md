@@ -4328,12 +4328,26 @@ The `boot_config.c:227` site, located with `PBL_SPIN_ERR` (freeze at the shared 
 loader at `0x08021bf4` calls `0x8021228` (a thunk → `0x802657c`) with `r0=[desc+0x10]`, and on
 a non-zero return ORs the low-16 with `0x37000000` (`0x08021bfe`) → `0x3700000d`, so
 `0x802657c` returned sub-error **`0xd`**. `R10=0x01000001` at the raise — the same alloc-fail
-class as the DDR/DAL walls — so `0x802657c` most likely fails to allocate a work buffer for
-the 2nd image from a DAL heap the idealised machine never provisions. **Next:** identify the
-2nd image (SDC-trace the partition) and trace `0x802657c`'s `0xd`/alloc path, then provide the
-buffer/heap or make that alloc non-fatal — the same remedy class as `0x080470b0` (1462). Each
-image cleared brings SBL1 closer to the TZ jump that performs the handoff and sets
-`[0x86513198]`.
+class as the DDR/DAL walls. `0x802657c` just wraps the signed-image loader **`0x804b168`**
+(the one the notes document), which returns `0xd`. The failing image is **devcfg** (the
+descriptor at `0x0805e204` has `[+0x10]=5` = image id 5 = `SBL1_GUIDS[5]`, and its name
+pointer `[+0x38]→0x08054365` = `"DEVCFG Image Loaded"`). devcfg is ELF64 like TZ, and there is
+**zero CE/crypto activity** between `QSEE Image Loaded` and the error — so it fails *early* in
+`0x804b168`, before hashing, in one of its first sub-calls (`0x804ade0` / `0x804a59c` /
+`0x804a7b4` / `0x804dc60`); the `0xd` is not a literal in `0x804b168` (propagated from a
+deeper callee). This matters because **devcfg is the DeviceConfig source for the config blob
+frontier 3 needs** — it is essential, not skippable.
+
+> [!tip] Strategic root-fix, not per-site stubs. Every SBL1 wall so far — `sbl1_mc.c:1462`
+> (stubbed `0x080470b0`), CPR, the direct-entry `355`, and now devcfg `227` — is the **same
+> unprovisioned-DAL-heap alloc failure** (`0x01000001`). SBL1's DDR/DAL heap is never created
+> (the DDR stubs `0x080467a0`/`0x08021f58` skip DDR bring-up; DRAM is mapped directly so the
+> heap setup is bypassed). The upstreamable fix is to **provide a working DAL heap** so the
+> allocs simply succeed, clearing the whole cascade (1462, devcfg, and future sites) at once —
+> rather than stubbing each alloc, which is the ducktape AGENTS.md warns against. **Next:**
+> find SBL1's heap-init (the global heap base/size the allocator `~0x8026b48`/`0x8005c68`
+> reads) and back it with a reserved RAM region, then re-run the PBL chain; devcfg should load,
+> then the remaining images, then the TZ jump that sets `[0x86513198]`.
 
 > [!warning]
 > The `PBL_SBL1_BOOT` direct-entry path (`sbl1_reset` jumps straight to SBL1 `0x08008010`) is
