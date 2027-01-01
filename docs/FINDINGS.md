@@ -4396,14 +4396,41 @@ sites (the next breakpoint targets), from capstone:
 devcfg descriptor `@0x0805e204` (words): `+0x00=0x15 +0x04=0 +0x08=0x1b +0x0c=1 +0x10=5 (id)
 +0x14=1 +0x18=1`, rest 0, `+0x3c→0x08054365` = `"DEVCFG Image Loaded"`.
 
-**Next session, step 1 — finish the devcfg trace.** With REA's gdb now on `gdb-multiarch`
-(below), breakpoint the callee-return sites above (≤6 per run, a53 hw-bp limit) plus the
-recorder `0x08022ce8` as backstop; at each stop read `monitor info registers` and find the
-return where `R00=0xd` on devcfg's path (QSEE's passes return 0). That callee is the culprit;
-then decide whether it is the unprovisioned `0x863000c0` image-load heap (base 0, via
-`0x804cf78`) or a devcfg-specific validation, and provide the missing resource (upstreamable,
-not a stub). Then: devcfg loads → remaining images → the SBL1→TZ jump that sets `[0x86513198]`
-→ QSEE cold-init → abl + USB/fastboot.
+**The devcfg trace is now DONE — `0xd` is a storage-device-read return in a devcfg-only load
+path.** Walked the loader with `gdb-multiarch` using a **`stepi; continue`** pattern (key: plain
+`continue` cannot resume *past* a hw breakpoint in AArch32 — it re-fires at the same PC; a
+single `stepi` steps off it first, then `continue` reaches the next bp). Reading `R00` at each
+callee return (QSEE's passes return success; the `R00=0xd` stop is devcfg's) gives the chain:
+
+- In `0x804b168`, after `0x804a7b4` returns 0, a global check at `0x804b1e0` and `[r8]` at
+  `0x804b1f8` (`cmp [r8],#1`) **split QSEE from devcfg**: QSEE has `[r8]!=1` → takes the
+  authenticated CE-BAM hash-load path (`0x804aa24`, which works); **devcfg has `[r8]==1`** →
+  takes the `0x804b212` branch → `bl 0x804b2d8`.
+- `0x804b2d8` (entered only on the `[r8]==1` path, so QSEE never runs it) reads descriptor
+  fields `r4+0x10..+0x2c` into a stack struct and is called **twice**: 1st all-success, **2nd**
+  fails — `bl 0x804a368` (`0x804b3d0`) returns `0xd` at `0x804b3d4`.
+- `0x804a368` returns `0x801eee0`'s value verbatim (its own literals are only `0x102`/`0x131`;
+  it even special-cases `cmp r0,#0xb` as acceptable, so `0xb`/`0` are OK and `0xd` is the real
+  failure). → `0x801eee0` (`0x801ef22 bl 0x801efbe`) → `0x801efbe`, which at `0x801f02a` does an
+  **indirect call `blx r2`, `r2 = [[r5+0x14]]`** (a storage-device **ops-vtable** read, `r0 =
+  [r5+0x1c]`, `r1 = sp+0xb8`) whose result becomes the propagated `0xd`.
+- Confirmed `0xd` is **never a `movs r0,#0xd` literal**: the only one in the whole storage layer
+  (`0x801e3a8`) does not fire. It is the device-read op's return value.
+
+So devcfg loads through a **different, non-authenticated device-read path** than QSEE (QSEE's
+BAM hash-load works; devcfg's vtable read at `0x801f02a` returns `0xd`). devcfg's own data is
+fine — its partition in `dumps/emmc.img` holds the whole `devcfg.mbn` (0x9c5c B) and its
+segments target valid DDR (`0x866e6000`/`0x866f5000`/`0x866f6000`). The fault is in the
+**device object / read op** this path uses.
+
+**Next session, step 2 — follow the vtable read.** With REA's gdb on `gdb-multiarch` (below),
+break at `0x801f02a` on devcfg's failing (2nd) `0x804b2d8` pass; read `r2` (the op fn-ptr) and
+`r0`/`r1`, and step into `blx r2` to see which storage op returns `0xd` and why — is the device
+object at `[r5+0x14]` uninitialised for the `[r8]==1` path, or is it a real read/range error
+for devcfg's LBA? Also worth checking **why `[r8]==1` for devcfg** (is that flag itself a
+symptom of unprovisioned state that should have routed devcfg through the BAM path?). Fix the
+missing resource (upstreamable, not a stub), then: devcfg loads → remaining images → the
+SBL1→TZ jump that sets `[0x86513198]` → QSEE cold-init → abl + USB/fastboot.
 
 > [!note] Tooling for the next session.
 > - **Debugger:** `gdb-multiarch` is the only gdb that speaks this aarch64 QEMU target. REA's
