@@ -354,6 +354,10 @@ static const ArenaStub arena_stubs[] = {
      * error-record/boot-decision function so the monitor can read R14 (the
      * caller = the panicking site) with the frame intact. `fe e7` = Thumb b .  */
     { 0x08022ce8, {0x82,0xb0,0x04,0x46}, {0xfe,0xe7,0x04,0x46}, "!PBL_SPIN_ERR" },
+    /* Diagnostic only (PBL_SPIN_CTX): spin at the entry of the sbl1_mc.c:355
+     * null-context guard fn (0x08047788) so the monitor can read r0 (=arg0) and
+     * [r0+0x30] and see which guard would fire.  `fe e7` = Thumb b .  */
+    { 0x08047788, {0x70,0xb5,0x9e,0xb0}, {0xfe,0xe7,0x9e,0xb0}, "!PBL_SPIN_CTX" },
 };
 static QEMUTimer *arena_patch_timer;
 

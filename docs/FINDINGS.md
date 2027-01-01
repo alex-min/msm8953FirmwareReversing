@@ -4345,10 +4345,19 @@ So **line 355 is a null-context guard, not a heap alloc**: the function requires
 non-NULL. The `+0x30` sub-object is never populated — an upstream init did not build it (the
 calls just before the site are `0x80465c0` and `0x8023e0c`). This is the same
 unprovisioned-state class as the DDR/CPR/1462 walls: SBL1 expects a context/resource that the
-idealised machine has not set up. **Next:** spin-trap `0x08047788`'s entry to read `r6` and
-`[r6+0x30]` (which of the two guards fires), then trace what should fill `[ctx+0x30]` before
-`0x0804725a` — either provide that resource or, matching the committed-stub pattern, make the
-guard non-fatal so the cascade continues toward the TZ handoff.
+idealised machine has not set up.
+
+Spin-trapping the guard's entry `0x08047788` (env `PBL_SPIN_CTX`) shows **arg0 itself is
+garbage: `r0 = r6 = 0x000001d3`** (the AArch32-SVC CPSR constant, i.e. an uninitialised/leaked
+value — not NULL, not a pointer), with caller-return `R14=0x0804725f`. So it is the *context
+handle*, not its `+0x30` field, that was never built. Tracing up: the one caller's enclosing
+function `0x080471f4` takes the context as **its own arg0** (`0x080471f6 mov r6,r0`) and only
+threads it down — so the bad `0x1d3` context originates **above** `0x080471f4`. **Next:**
+walk one more frame up to find where this context pointer should be produced (a handle
+lookup/alloc that the unprovisioned machine leaves unset), then either provide that resource
+or, matching the committed-stub pattern, make the guard non-fatal so the cascade continues
+toward the TZ handoff. The `PBL_SPIN_ERR`/`PBL_SPIN_CTX` opt-in spin stubs (`qemu/msm8953.c`)
+are the reusable tool for this frame-by-frame trace.
 
 ## Harness scope and what "complete" means (2026-12-27)
 
