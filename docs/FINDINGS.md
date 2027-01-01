@@ -4448,6 +4448,15 @@ embedded id/version is `0xc`, not the `5` SBL1's boot_config assigns to the devc
 takes the non-authenticated `[r8]==1` load path (vs QSEE's working CE-BAM hash-load), and that
 path cross-checks the image's declared id/version against the descriptor.
 
+> [!note] Provenance angle. Inspecting the signed **hash-table metadata** (ph1, the
+> `0x2200000`-flag segment, format v3 — word[1]=3 for every image) of `tz.mbn` and
+> `devcfg.mbn` does not surface `0xc`/`5` at a plainly-named offset, so `0x803a3b4` derives the
+> compared value from it (decode pending). Key open question for the fix: **are all the
+> `dumps/*.mbn` from the same firmware build?** A `0xc`-vs-`5` id/version mismatch would also
+> arise if `dumps/devcfg.mbn` came from a *different* build/device than `sbl1.mbn` — the check
+> exists precisely to reject a mismatched devcfg. Do **not** patch past it (that breaks the
+> "full TZ", no-stub rule); resolve the image instead.
+
 **Next session, step 3 — fix the devcfg slot.** Determine the embedded id/version of each
 `dumps/*.mbn` and which one carries `5` for SBL1's devcfg slot: (a) is `dumps/devcfg.mbn`
 actually a different image (id `0xc`) mis-placed by the GUID guess, and the real id-`5` image
