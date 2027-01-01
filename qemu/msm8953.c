@@ -350,6 +350,10 @@ static const ArenaStub arena_stubs[] = {
     { 0x08021ba6, {0x00,0x28,0x51,0xd0}, {0x00,0x28,0x00,0xbf}, "PBL_NO_HLOS_STUB" },  /* beq err -> nop */
     { 0x08022dba, {0x18,0xb1,0x13,0x48}, {0x03,0xe0,0x13,0x48}, "PBL_NO_HLOS_STUB" },  /* cbz -> b HLOS */
     { 0x08046c8c, {0x01,0x28,0x07,0xd0}, {0x01,0x28,0x07,0xe0}, "PBL_NO_CLKVERIFY_STUB" },
+    /* Diagnostic only (opt-in via PBL_SPIN_ERR): spin at the entry of the
+     * error-record/boot-decision function so the monitor can read R14 (the
+     * caller = the panicking site) with the frame intact. `fe e7` = Thumb b .  */
+    { 0x08022ce8, {0x82,0xb0,0x04,0x46}, {0xfe,0xe7,0x04,0x46}, "!PBL_SPIN_ERR" },
 };
 static QEMUTimer *arena_patch_timer;
 
@@ -367,7 +371,13 @@ static void arena_patch_tick(void *opaque)
         cpu_physical_memory_read(arena_stubs[0].va, buf, sizeof(buf));
         if (memcmp(buf, arena_stubs[0].orig, sizeof(buf)) == 0) {
             for (size_t i = 0; i < ARRAY_SIZE(arena_stubs); i++) {
-                if (arena_stubs[i].off_env && getenv(arena_stubs[i].off_env)) {
+                const char *env = arena_stubs[i].off_env;
+                if (env && env[0] == '!') {
+                    /* opt-in: apply only when the named env var is set */
+                    if (!getenv(env + 1)) {
+                        continue;
+                    }
+                } else if (env && getenv(env)) {
                     continue;
                 }
                 cpu_physical_memory_write(arena_stubs[i].va,

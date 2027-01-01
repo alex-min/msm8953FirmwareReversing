@@ -4308,6 +4308,48 @@ something QSEE builds from DevCfg on its own. **Two fixes, by fidelity:**
   halt, like the harvested SMEM), or to find SBL1's config-assembly routine and what DevCfg
   nodes it reads.
 
+### Corrected: with the committed stubs, SBL1 halts early at sbl1_mc.c:355 (2027-01-01)
+
+> [!warning]
+> The memory note and [[Authentic PBL→SBL1 boot]] named the **keymaster load** as the SBL1
+> frontier. That state was reached with *extra temporary* arena-patch spin stubs. With only
+> the **committed** stubs (DDR params/training, sbl1_mc:1462, CPR, HLOS, clk-verify), the
+> reproducible wall is **earlier**: `PBL_SBL1_BOOT=1 PBL_EMMC=dumps/emmc.img` prints
+> `Error code 1000001 at sbl1_mc.c Line 355` and parks. At that point TZ is **not** resident
+> at `0x86500000` and no SMEM/config is built — the SBL1→TZ handoff has not happened, so this
+> wall (not keymaster) is what blocks the authentic path and, through it, frontier 3.
+
+The boot log ends `… elf_segs_hash_verify_entry … SBL1, Start → Error code 1000001 at
+sbl1_mc.c Line 355`. Verified live that **all committed arena stubs apply** (e.g. the HLOS
+stub at `0x08022dba` reads back its patch `03 e0 13 48`), so this is a genuine new wall, not a
+missing stub. Line numbers are not execution order: line 355 is reached *after* the 1462/CPR
+stubs.
+
+Located with an **opt-in spin stub** (`qemu/msm8953.c`, env `PBL_SPIN_ERR`, applied via a new
+`!ENV` "apply-only-when-set" convention in the arena-patch loop): patch the error-record
+function entry `0x08022ce8` to Thumb `b .` (`fe e7`) so the monitor reads the frame intact.
+At the freeze: `R01=0x163` (=355), `R02=0x01000001` (error code), `R00=0x08047888`
+(→ `"sbl1_mc.c"`), `R14=0x08047877` (the caller). So the panicking site is `0x08047868`.
+
+Disassembly (Thumb) of the function at `0x08047788`:
+```
+0x08047788  push {r4,r5,r6,lr}; sub sp,#0x78; mov r4,r0   ; r4 = arg0 (a context handle)
+0x0804778e  cmp r4,#0 ; beq 0x8047868                     ; arg0 == NULL  -> error (line 355)
+0x08047792  ldr r1,[r4,#0x30] ; cmp r1,#0 ; beq 0x8047868 ; [arg0+0x30] == NULL -> error
+0x08047798  movs r2,#0x78 ; mov r0,sp ; bl 0x8041f78       ; (success path: build the struct)
+…
+0x08047868  ldr r0,…; movw r1,#0x163; ldr r2,…(=0x01000001); ldr r3,[r0]; adr r0,…"sbl1_mc.c"; blx r3
+```
+So **line 355 is a null-context guard, not a heap alloc**: the function requires both its arg0
+(`r6` at the one caller `0x0804725a`: `mov r0,r6; bl 0x8047788`) and `[arg0+0x30]` to be
+non-NULL. The `+0x30` sub-object is never populated — an upstream init did not build it (the
+calls just before the site are `0x80465c0` and `0x8023e0c`). This is the same
+unprovisioned-state class as the DDR/CPR/1462 walls: SBL1 expects a context/resource that the
+idealised machine has not set up. **Next:** spin-trap `0x08047788`'s entry to read `r6` and
+`[r6+0x30]` (which of the two guards fires), then trace what should fill `[ctx+0x30]` before
+`0x0804725a` — either provide that resource or, matching the committed-stub pattern, make the
+guard non-fatal so the cascade continues toward the TZ handoff.
+
 ## Harness scope and what "complete" means (2026-12-27)
 
 A note for future sessions, so effort goes where it can pay off. The emulation harness is
