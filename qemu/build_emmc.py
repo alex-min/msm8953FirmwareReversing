@@ -50,9 +50,14 @@ SBL1_GUIDS = [
 # GUID->image names confirmed via gdisk's type database (sgdisk -L). SBL1 loads
 # QSEE(tz) first (its descriptor points at SBL1_GUIDS[0]); the rest of the array
 # are partitions SBL1's partition manager may access. aboot's type GUID is NOT
-# in SBL1's array, so it gets its own well-known APPSBL entry. The two GUIDs
-# gdisk doesn't recognise ([5],[9]) carry devcfg/keymaster as a working guess,
-# refined from the boot log. Empty partitions still give SBL1 a GPT entry.
+# in SBL1's array, so it gets its own well-known APPSBL entry.
+# devcfg's real type GUID is SBL1_GUIDS[9], not [5]: the image-load descriptors in
+# SBL1's data (0x0805e1a0..) each point at their type GUID via field +0x38, and the
+# DEVCFG descriptor (0x0805e204) points at SBL1_GUIDS[9] (0x0805ed05) -- verified
+# together with QSEE->[0], RPM->[1], APDP->[8] (all confirmed by the cert SW_IDs:
+# devcfg.mbn=5 matches DEVCFG descriptor +0x10=5). keymaster is NOT in SBL1's
+# descriptor table (TZ/QSEE loads it later), so [5] is the best remaining slot for
+# it. Empty partitions still give SBL1 a GPT entry.
 # Synthesised CDT (Configuration Data Table). boot_config_data_table_init
 # (sbl1 0x08026fb4) reads 0x36 bytes from offset 0 of the cdt partition into a
 # RAM buffer and gates on exactly two things: a "CDT\0" magic (LE32 0x00544443)
@@ -81,11 +86,11 @@ PARTS = [
     ("ddr",    SBL1_GUIDS[2],  None),                 # DDR
     ("cdt",    SBL1_GUIDS[3],  make_cdt()),           # CDT (synthesised)
     ("ramdump",SBL1_GUIDS[4],  None),                 # RAM dump
-    ("devcfg", SBL1_GUIDS[5],  "devcfg.mbn"),         # (gdisk-unknown) guess
+    ("km",     SBL1_GUIDS[5],  "keymaster64.mbn"),    # [5]: best remaining guess
     ("sec",    SBL1_GUIDS[6],  None),                 # SEC
     ("dpo",    SBL1_GUIDS[7],  None),                 # DPO
     ("apdp",   SBL1_GUIDS[8],  None),                 # APDP
-    ("km",     SBL1_GUIDS[9],  "keymaster64.mbn"),    # (gdisk-unknown) guess
+    ("devcfg", SBL1_GUIDS[9],  "devcfg.mbn"),         # [9]: confirmed by descriptor +0x38
     ("misc1",  SBL1_GUIDS[10], None),                 # misc 1
     ("aboot",  ABOOT,          "emmc_appsboot.mbn"),  # APPSBL
 ]

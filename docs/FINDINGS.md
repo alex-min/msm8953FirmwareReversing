@@ -4464,6 +4464,19 @@ path cross-checks the image's declared id/version against the descriptor.
 > resolve it. Likely (A): `0xc` is a plausible real devcfg SW_ID and `5` looks like the array
 > index, so the next concrete task is to trace the origin of the expected `[r4+0x20]`.
 
+> [!success] **RESOLVED — a `build_emmc.py` partition-mapping bug; `dumps/devcfg.mbn` is the
+> correct image.** Two confirmations: (1) the expected `[r4+0x20]` traces to the loader's `fp` =
+> the descriptor's `+0x10` SW_ID field, and SBL1's descriptor table reads **QSEE=`0x7`,
+> RPM=`0xa`** (both match the known QC SW_IDs, proving `+0x10` *is* the SW_ID), with
+> **DEVCFG=`0x5`**. (2) The SW_ID in each dump's signing cert: `tz=7`, `rpm=0xa`,
+> **`devcfg=5`** (correct!), **`keymaster64=0xc`**, `aboot=…09`. So the `0xc` SBL1 parsed while
+> loading the devcfg slot (expects `5`) is **keymaster's** cert — SBL1's devcfg lookup lands on
+> the **keymaster partition**. `qemu/build_emmc.py` flags exactly the devcfg(`[5]`) and
+> keymaster(`[9]`) type GUIDs as unrecognised "working guesses"; that guess is wrong, so the
+> devcfg slot resolves to keymaster's data. **The fix is in `build_emmc.py`** (make the
+> partition SBL1 matches for devcfg carry `devcfg.mbn`), not the firmware. This retires the
+> provenance worry — the dumps are a matched set (all `HW_ID=000460E1`, `OEM_ID=0`).
+
 **Next session, step 3 — fix the devcfg slot.** Determine the embedded id/version of each
 `dumps/*.mbn` and which one carries `5` for SBL1's devcfg slot: (a) is `dumps/devcfg.mbn`
 actually a different image (id `0xc`) mis-placed by the GUID guess, and the real id-`5` image
