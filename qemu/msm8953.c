@@ -853,6 +853,23 @@ static void sbl1_to_tz(CPUState *cs, run_on_cpu_data data)
         cpu_physical_memory_write(0x866140f0, zeros, sizeof(zeros));
     }
 
+    /*
+     * QSEE's boot arg is x0 at the TZ entry (stashed by the monitor prologue at
+     * 0x86500004 and used as the source for its 0x558-byte boot-param/registry
+     * copy). cpu_reset leaves it 0, so the monitor reads params from VA 0 (the
+     * BootROM) -> garbage registry -> cold-init data-abort loop. Until SBL1's
+     * real config pointer is wired in, PBL_TZ_X0CFG points x0 at a zeroed
+     * scratch blob: an empty registry (count 0), the clean-boot state, which
+     * lets the registry lookup proceed instead of walking off. ADDR overridable.
+     */
+    if (getenv("PBL_TZ_X0CFG")) {
+        const char *as = getenv("PBL_TZ_X0CFG_ADDR");
+        uint64_t scratch = as ? strtoull(as, NULL, 0) : 0x87000000;
+        uint8_t zeros[0x558] = {0};
+        cpu_physical_memory_write(scratch, zeros, sizeof(zeros));
+        ARM_CPU(cs)->env.xregs[0] = scratch;
+    }
+
     tz_abl_entry = 0x8f600000;  /* abl entry SBL1 loaded */
     if (park) {
         tz_qsee_park = strtoull(park, NULL, 0);
