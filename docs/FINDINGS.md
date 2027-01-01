@@ -4338,16 +4338,23 @@ pointer `[+0x38]→0x08054365` = `"DEVCFG Image Loaded"`). devcfg is ELF64 like 
 deeper callee). This matters because **devcfg is the DeviceConfig source for the config blob
 frontier 3 needs** — it is essential, not skippable.
 
-> [!tip] Strategic root-fix, not per-site stubs. Every SBL1 wall so far — `sbl1_mc.c:1462`
-> (stubbed `0x080470b0`), CPR, the direct-entry `355`, and now devcfg `227` — is the **same
-> unprovisioned-DAL-heap alloc failure** (`0x01000001`). SBL1's DDR/DAL heap is never created
-> (the DDR stubs `0x080467a0`/`0x08021f58` skip DDR bring-up; DRAM is mapped directly so the
-> heap setup is bypassed). The upstreamable fix is to **provide a working DAL heap** so the
-> allocs simply succeed, clearing the whole cascade (1462, devcfg, and future sites) at once —
-> rather than stubbing each alloc, which is the ducktape AGENTS.md warns against. **Next:**
-> find SBL1's heap-init (the global heap base/size the allocator `~0x8026b48`/`0x8005c68`
-> reads) and back it with a reserved RAM region, then re-run the PBL chain; devcfg should load,
-> then the remaining images, then the TZ jump that sets `[0x86513198]`.
+The malloc path (`0x8026b48` → `0x804cb64`, heap-control struct at `*(0x0805efa4)`, lazy-init
+`0x804d0a0`, region lookup `0x804cf78`) **works** for the general SBL1 heap — QSEE's 1.5 MB
+load and the SMEM builds all allocate successfully, so there is no blanket "heap unprovisioned"
+problem.
+
+> [!caution] Inference to confirm. At the devcfg failure, `*(0x0805efa4)` points at a heap
+> struct in the **`0x86300000` DDR/SMEM region** (`0x863000c0`) whose base `[+0xc]=0` and init
+> flag `[+0x1c]=0` — i.e. an image-load/DDR heap that is **not** set up (distinct from the
+> working early heap). Its backing region comes from `0x804cf78` (region-type lookup); a base
+> of 0 means that region is unprovisioned. It is **plausible but not yet proven** that devcfg's
+> `0xd` is this heap's alloc failing (the `R10=0x01000001` at the raise is consistent but may
+> be stale). **Next, to confirm:** spin-stub inside `0x804b168` to find which of its early
+> sub-calls (`0x804ade0`/`0x804a59c`/`0x804a7b4`/`0x804dc60`) returns `0xd`, and whether it
+> routes through `0x804cb64`/`0x804d0a0` on the `0x863000c0` heap. If so, the fix is to back
+> that region (what `0x804cf78` resolves) so the image-load heap initialises; otherwise the
+> `0xd` is a devcfg-specific validation error to be read at that sub-call. Either way the aim is
+> the same: devcfg loads → remaining images → the TZ jump that sets `[0x86513198]`.
 
 > [!warning]
 > The `PBL_SBL1_BOOT` direct-entry path (`sbl1_reset` jumps straight to SBL1 `0x08008010`) is
