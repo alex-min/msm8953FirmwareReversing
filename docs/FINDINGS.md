@@ -4323,6 +4323,18 @@ something QSEE builds from DevCfg on its own. **Two fixes, by fidelity:**
 > handoff that sets `[0x86513198]` (frontier 3) is now only a few image-loads away.
 > `[0x86513198]` is still 0 at this halt because the handoff happens *after* all images load.
 
+The `boot_config.c:227` site, located with `PBL_SPIN_ERR` (freeze at the shared error recorder
+`0x08022ce8`; at the halt `R01=0xe3`=227, `R02=0x3700000d`, caller `R14=0x08021c09`): the
+loader at `0x08021bf4` calls `0x8021228` (a thunk → `0x802657c`) with `r0=[desc+0x10]`, and on
+a non-zero return ORs the low-16 with `0x37000000` (`0x08021bfe`) → `0x3700000d`, so
+`0x802657c` returned sub-error **`0xd`**. `R10=0x01000001` at the raise — the same alloc-fail
+class as the DDR/DAL walls — so `0x802657c` most likely fails to allocate a work buffer for
+the 2nd image from a DAL heap the idealised machine never provisions. **Next:** identify the
+2nd image (SDC-trace the partition) and trace `0x802657c`'s `0xd`/alloc path, then provide the
+buffer/heap or make that alloc non-fatal — the same remedy class as `0x080470b0` (1462). Each
+image cleared brings SBL1 closer to the TZ jump that performs the handoff and sets
+`[0x86513198]`.
+
 > [!warning]
 > The `PBL_SBL1_BOOT` direct-entry path (`sbl1_reset` jumps straight to SBL1 `0x08008010`) is
 > **not** the authentic path and is a dead end: it sets ELR/SPSR but leaves the PBL→SBL1
