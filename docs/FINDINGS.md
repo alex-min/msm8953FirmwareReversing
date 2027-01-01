@@ -4646,6 +4646,22 @@ the same `x0`/blob would also fix the synth `PBL_TZ_ABL` path.)
 > **further service lookups for other keys** that a one-entry registry cannot satisfy. So the
 > full real registry (all of SBL1's service entries) is required, not a single patched id.
 
+**SBL1-side handoff mapped (static).** SBL1's QSEE-launch function is **`0x08042150`** (Thumb;
+logs the "QSEE Execution" milestone at `0x0804216a`/`0x080082ce`). It looks up the QSEE image's
+attributes by selector (`0x0802641c`/`0x080263f2`, sel `7`) into a small struct at `r4`
+(`[r4]`, `[r4+4]`, `[r4+8]`), builds the launch descriptor on the stack
+(`{0x86500000, 0x86500000, 0x800, 2, 0x30, 0x104}` — matching the table at `0x0804ebf0`), and for
+`[r4+8]==2` transfers to TZ via `blx 0x0800831c` with `r0=[r4]`, `r1=r5+8`. `0x0800831c` is a
+trampoline `ldr pc,[pc,#-4]` → `*[0x08008320]` (the AArch32→AArch64 EL3 switch; the literal is `0`
+in the static image and is filled at runtime). Per the handoff contract, TZ's `x0` = SBL1's `r0`
+(zero-extended) = **`[r4]`**. So `[r4]` at this launch is the config/boot-param pointer the real
+firmware hands TZ — the value `sbl1_to_tz` must capture and place in `x0`.
+**Capture caveat:** in the current emulation SBL1 runs at secure EL1 and the AArch64 switch target
+`[0x08008320]` is `0`, so SBL1's real handoff may not execute the same way — the robust way to get
+`[r4]` is a harness tap at `0x08042232`/`0x080421fc` (read `r0`) during the SBL1 run, then dump the
+`0x558` blob it points at to confirm a valid registry (count `1..0xb`, an id-`5` entry), and wire
+that pointer into `x0`.
+
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
 `dumps/*.mbn` and which one carries `5` for SBL1's devcfg slot: (a) is `dumps/devcfg.mbn`
