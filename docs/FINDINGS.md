@@ -4678,13 +4678,39 @@ spin-stub, not a breakpoint.)
 > `0x86577330`. The pointer is now known and faithful, but **SBL1 does not populate the service
 > entries** in this emulation. That is the real remaining gap.
 
-**Next (open):** find SBL1's QSEE service-registry **builder** — the code that fills
-`0x08069c48`'s `+0xc` count and the `0x78`-stride entries (incl. id 5) before the handoff. It is
-upstream of `0x0804210a` (where `r5`/`r1` are set up). Determine its source (a QSEE-services table
-from DevCfg, a built-in list, or an SMEM item) and why it leaves count 0 here — a step that did
-not run, or a data source the emulation does not provide. Once the entries are built,
-`sbl1_to_tz` should set `x0 = 0x08069c48` (the faithful pointer) and QSEE cold-init should pass
-the lookups. Until then `PBL_TZ_X0CFG` (empty registry) gets QSEE to the clean `0x86577330` park.
+> [!success] **Correction — the registry is NOT empty; it is the real image table (2027-01-01).**
+> The "count 0" above was a read-indexing mistake. Dumping the full `0x558` blob at `x0 =
+> 0x08069c48` shows a **magic header** `0xce473d94 0x3cb237ba`, version `1`, **count `6`** at
+> `+0xc`, then 6 entries at `+0x18` stride `0x78` of `{id, type, load_base, …}`:
+> `id 0` (base `0x08005000`), `id 7`=TZ (`0x86500000`), `id 5`=DevCfg (`0x866e6000`), `id 0x200`,
+> `id 0xa`=RPM, `id 9`=abl (`0x8f600000`) — the QC SW_IDs of exactly the images SBL1 loaded. So
+> `x0 = 0x08069c48` **is** the genuine boot-param/image registry. `sbl1_to_tz` now sets
+> `x0 = 0x08069c48` by default (override `PBL_TZ_X0`); the blob persists in DDR across `cpu_reset`.
+
+**Registry wired → QSEE advances past the lookup wall (2027-01-01).** With `x0 = 0x08069c48`,
+QSEE cold-init no longer parks at `0x86577330`; it runs further and parks at a **new** site
+`0x86540530` (`b .`), reached via a deliberate panic: `orr w0, wzr, #3; bl 0x86549428` (error
+logger) after an init step returned non-zero. Not a data abort — `ESR/ELR/FAR = 0`.
+
+**New wall — QSEE secure-memory init can't resolve a DeviceConfig path (2027-01-01, runtime-
+confirmed).** The cold-init driver calls two steps; step A (`0x865a2f18`) passes, step B
+(`0x8654026c`, the secure-memory/region setup that iterates a region table at `0x86611838`,
+count at `0x866196a8`) returns non-zero → panic. Its **first** sub-call `0x8654088c` returns `-1`
+(confirmed: `w0=0xffffffff`). `0x8654088c` does a DeviceConfig lookup of the path string
+**`/dev/icbcfg/boot`** via `0x865bb890` → resolver `0x865baaf0` → `0x8655ad18`, which fetches a
+config **source** handle via `0x8655a960(n)`: source 1 at global `[0x86612988]`, source 2 at
+`[0x86612990]`, lazy-initialised (`0x8655b264` / `0x8655b28c`). At the park **both handles read
+`0` ** — source-1 init `0x8655b264` (→ `0x8655b130`, parsing the built-in config descriptor at
+`0x865fdd38`: magic `0x200b`, data ptr `0x865e5160`) runs but fails to populate `[0x86612988]`,
+so every config lookup fails. The node `/dev/icbcfg/boot` **exists in `tz.mbn`** (QSEE's own
+built-in config tree — 52 `/dev/` nodes), so the data is present; QSEE's DeviceConfig subsystem
+is simply not initialised at runtime here.
+
+**Next (open):** find why QSEE's DeviceConfig source-1 init (`0x8655b264`→`0x8655b130`) leaves
+`[0x86612988]` null — what `0x8655b130` needs from the built-in config descriptor at `0x865fdd38`
+(a QSEE heap allocation, a parse/validation of the `0x200b` blob at `0x865e5160`) that the
+emulation does not satisfy. That is the gate for `/dev/icbcfg/boot` and the secure-memory init,
+which stands between QSEE cold-init and the abl handoff.
 
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
