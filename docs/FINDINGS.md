@@ -4423,14 +4423,48 @@ fine — its partition in `dumps/emmc.img` holds the whole `devcfg.mbn` (0x9c5c 
 segments target valid DDR (`0x866e6000`/`0x866f5000`/`0x866f6000`). The fault is in the
 **device object / read op** this path uses.
 
-**Next session, step 2 — follow the vtable read.** With REA's gdb on `gdb-multiarch` (below),
-break at `0x801f02a` on devcfg's failing (2nd) `0x804b2d8` pass; read `r2` (the op fn-ptr) and
-`r0`/`r1`, and step into `blx r2` to see which storage op returns `0xd` and why — is the device
-object at `[r5+0x14]` uninitialised for the `[r8]==1` path, or is it a real read/range error
-for devcfg's LBA? Also worth checking **why `[r8]==1` for devcfg** (is that flag itself a
-symptom of unprovisioned state that should have routed devcfg through the BAM path?). Fix the
-missing resource (upstreamable, not a stub), then: devcfg loads → remaining images → the
-SBL1→TZ jump that sets `[0x86513198]` → QSEE cold-init → abl + USB/fastboot.
+**ROOT CAUSE (traced to the literal): a header version/id mismatch, image says `0xc` vs
+expected `5`.** Continued the `stepi; continue` walk down the read op `[r5+0x14]+8` =
+**`0x804b5c4`** (the MBN/ELF hash-segment parser; R12=`0x0804b5c5` at the `blx` `0x801efa4`),
+called `(r0=device-ctx 0x08057bb0 magic "BSBP", r1=1, r2=parse-ctx r4, r3=0x0806c128)`. It is
+invoked twice: the 1st returns 0, the **2nd returns `0xd`** at `0x804b760` (`mov.w ip,#0xd`, log
+line `0x671`). `0xd` is a **literal** after all — the earlier capstone sweep only matched
+`movs r0,#0xd`; this is `mov.w ip,#0xd` (and a twin at `0x804b744`), a different encoding into a
+different register, so the "no literal fires" reasoning held for `r0` but missed these.
+
+At the failing check (`0x804b71e`–`0x804b74e`): `r3 = [r4+0x20] = 5` is the **expected** id
+(the parse-ctx field; devcfg's loader descriptor `@0x0805e204` has `[+0x10]=5`), compared
+against `[sp+0x60] = 0xc`, which `0x803a3b4` **parsed from the image's hash segment** read into
+DDR at `[r4+0x10]=0x8672c7a8` (len `[r4+0x14]=0x1800`). The compare tries full / `>>16` / `&
+0xffff` forms (so `[r4+0x20]` may pack major<<16|minor — a version, or an image id); none equal
+`0xc`, so `ip=0xd`. Live values confirmed: `R03=5`, stack `[sp+0x60]=0x0000000c`, parse-ctx
+`r4=0x08057e98` (`+0x10=0x8672c7a8 +0x14=0x1800 +0x18=0x8672c6a8 +0x1c=0x100 +0x20=5`).
+
+So **the image sitting in the devcfg slot declares field `0xc` while SBL1's config expects `5`
+for that slot.** `qemu/build_emmc.py` explicitly marks the devcfg (and keymaster) partition
+**type GUID a "working guess … refined from the boot log"** — so the most likely cause is a
+**slot/partition mismatch**: `dumps/devcfg.mbn` is (or is being read as) the image whose
+embedded id/version is `0xc`, not the `5` SBL1's boot_config assigns to the devcfg slot. devcfg
+takes the non-authenticated `[r8]==1` load path (vs QSEE's working CE-BAM hash-load), and that
+path cross-checks the image's declared id/version against the descriptor.
+
+**Next session, step 3 — fix the devcfg slot.** Determine the embedded id/version of each
+`dumps/*.mbn` and which one carries `5` for SBL1's devcfg slot: (a) is `dumps/devcfg.mbn`
+actually a different image (id `0xc`) mis-placed by the GUID guess, and the real id-`5` image
+belongs in `SBL1_GUIDS[5]`? or (b) is the descriptor's expected `5` itself mis-derived (then
+trace where `[r4+0x20]` is populated — the boot image table at/near `0x0805e204`)? Cross-check
+`0x803a3b4` (what field of the hash segment it returns as `[sp+0x60]`) to name the field
+exactly. Fix `build_emmc.py`'s devcfg partition (upstreamable data fix, not a stub), then:
+devcfg loads → remaining images → the SBL1→TZ jump that sets `[0x86513198]` → QSEE cold-init →
+abl + USB/fastboot.
+
+**Debugging note that unblocked all of the above:** plain `continue` cannot resume *past* a hw
+breakpoint while the CPU is in AArch32 under this aarch64 gdbstub — it re-fires at the same PC.
+A single **`stepi` steps off the bp, then `continue`** reaches the next one; `stepi` itself
+advances the AArch32 PC correctly. With that, walking the call tree (reading `R00` at each
+callee return via `monitor info registers`, QSEE's passes return success, the `0xd` stop is
+devcfg's) is reliable. This is how the whole `0x804b168 → 0x804b2d8 → 0x804a368 → 0x801eee0
+→ 0x804b5c4 @0x804b760` chain was pinned.
 
 > [!note] Tooling for the next session.
 > - **Debugger:** `gdb-multiarch` is the only gdb that speaks this aarch64 QEMU target. REA's
