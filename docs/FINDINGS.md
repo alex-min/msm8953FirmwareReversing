@@ -4569,27 +4569,43 @@ requirement for execution; abl does not yet boot because QSEE cold-init hits the
      NOPs), entries at `+0x18` stride `0x78`. The count is **garbage-large**, so the loop walks
      ~8000 entries off the mapped region into unmapped `0x86700058`.
    - The count is written by `registry_init(src)` at **`0x86577238`**: `if (src) memcpy(0x866140f0,
-     src, 0x558)` (`bl 0x8658a994`). `src` is the function's arg0 — a ~`0x558`-byte config blob
-     the caller supplies. In the SBL1 path that blob carries the garbage count.
+     src, 0x558)` (`bl 0x8658a994`). `src` is the function's arg0, which traces straight back to
+     **QSEE's boot argument** `x0` at the S-EL1 entry `0x86540000` (saved there, passed through
+     cold-init `0x865403e4` as `x24`).
    - Why it loops forever: the EL1 abort handler (`0x865428c8` → context-save at `0x86542900`)
      cannot resolve an unmapped read, so it `eret`s back to `0x86577820`, which re-faults. (When
      the faulting SP is itself near the bottom of the mapped region the handler's own
      `sub sp,#0x130; stp` underflows below `0x86500000` and faults too — a second recursion.)
-   - `PBL_TZ_REGZERO` zeros the stale header at handoff time, but QSEE's own `registry_init`
-     **overwrites it afterward** (the first fault is unchanged with it on), so the real fix is the
-     blob source, not a poke.
+
+> [!warning] **Correction — this is a pre-existing EL3-monitor gap, not SBL1-specific.** A direct
+> A/B at the QSEE entry `0x86540000` shows `x0 = 0x865131a8` and `[0x86513198] = 0x865131a8` are
+> **identical in the synth `PBL_TZ_ABL` path and the SBL1 path**, and the synth path **also**
+> fault-loops at `0x86542924`/`0x8654292c` — it does *not* reach the old `0x86544b94` park
+> (that machine comment is stale). So the garbage registry is not something SBL1 does differently;
+> it is how the EL3 monitor builds QSEE's boot arg in this emulation, the same both ways.
+> `PBL_TZ_REGZERO` (zeroing the header at handoff) does nothing useful: QSEE's `registry_init`
+> refills it from the same source. The SBL1 integration is sound; this blocker sits one level
+> below it, in the monitor.
+
+The monitor builds QSEE's boot arg at **`0x86500ccc`** (called from `0x86500210`): it `memcpy`s
+`0x558` bytes (`0x86507268` is a plain memcpy) from the pointer in `[0x86513198]` into the buffer
+`0x865131a8` (inside the monitor's `0x86513000` struct), then repoints `[0x86513198]` at
+`0x865131a8`. The image at `0x865131a8` is zero, so the `0xea0000xx`-looking bytes (count word
+`[+0xc]=0xea000078`) are copied in at runtime from `[0x86513198]`'s **pre-builder source** — a
+value set even earlier in the monitor's EL3 cold-init, the same in both paths.
 
 > [!caution] Not an exploit and not "done". QSEE executes but does not complete cold-init; abl
 > still does not boot. `PBL_TZ_SEED`/`PBL_TZ_REGZERO` are provisioning/diagnostic A/B gates, not
 > a bypass of any TZ check.
 
-**Next:** find the **caller of `0x86577238`** and what pointer it passes as the registry source
-blob — why that `~0x558`-byte blob has a sane count in a clean-DDR TZ boot (`tz_reset` path
-reaches the QSEE park `0x86544b94`) but garbage under SBL1's real DDR state. Either a
-QSEE-config structure SBL1 should have provisioned differently, or a pointer QSEE computes from
-SMEM/DevCfg that resolves differently here. Fix the source so the count is valid (`1..0xb`);
-then QSEE should reach its terminal park and the `tz_handoff` trampoline erets to abl
-non-secure → abl runs → USB → fastboot. Do **not** patch past the lookup.
+**Next:** trace `[0x86513198]`'s **pre-builder source** — find the monitor code that sets it
+before `0x86500ccc` runs (upstream of the caller `0x86500210`), and what region it points at
+(a secure-config/DevCfg/boot-param area the monitor reads). That region holds the `~0x558`-byte
+QSEE boot-param/registry blob; in real hardware its count is `1..0xb`, here it is branch-table
+garbage, so the monitor is reading an unprovisioned/mis-modelled source. Provision that source
+(do **not** patch past the lookup). Then QSEE should finish cold-init, reach its terminal park,
+and the `tz_handoff` trampoline erets to abl non-secure → abl runs → USB → fastboot. Because the
+gap is in the monitor, fixing it helps the synth path too.
 
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
