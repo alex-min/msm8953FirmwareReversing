@@ -361,9 +361,22 @@ static const ArenaStub arena_stubs[] = {
 };
 static QEMUTimer *arena_patch_timer;
 
+/*
+ * PBL_SBL1_TZ_ABL integration: after the authentic PBL->SBL1 boot provisions
+ * real DDR/SMEM/DevCfg, SBL1 tears down its MMU and parks (b . at 0x002244dc),
+ * because in this path it runs at secure EL1 with no live EL3 monitor to do the
+ * secure->non-secure world switch into abl. Watch for that park and hand control
+ * to the real TZ monitor at EL3 (sbl1_to_tz, defined after the tz_* block), so
+ * QSEE cold-inits with SBL1's genuine state and boots abl non-secure.
+ */
+#define SBL1_PARK_VA 0x002244dc
+static bool sbl1_tz_done;
+static void sbl1_to_tz(CPUState *cs, run_on_cpu_data data);
+
 static void arena_patch_tick(void *opaque)
 {
-    uint32_t pc = ARM_CPU(first_cpu)->env.regs[15];
+    CPUARMState *env = &ARM_CPU(first_cpu)->env;
+    uint32_t pc = env->regs[15];
     uint8_t buf[4];
 
     /* Patch only once SBL1 is executing (PC in the arena). The PBL ELF-loads
@@ -375,22 +388,34 @@ static void arena_patch_tick(void *opaque)
         cpu_physical_memory_read(arena_stubs[0].va, buf, sizeof(buf));
         if (memcmp(buf, arena_stubs[0].orig, sizeof(buf)) == 0) {
             for (size_t i = 0; i < ARRAY_SIZE(arena_stubs); i++) {
-                const char *env = arena_stubs[i].off_env;
-                if (env && env[0] == '!') {
+                const char *off_env = arena_stubs[i].off_env;
+                if (off_env && off_env[0] == '!') {
                     /* opt-in: apply only when the named env var is set */
-                    if (!getenv(env + 1)) {
+                    if (!getenv(off_env + 1)) {
                         continue;
                     }
-                } else if (env && getenv(env)) {
+                } else if (off_env && getenv(off_env)) {
                     continue;
                 }
                 cpu_physical_memory_write(arena_stubs[i].va,
                                           arena_stubs[i].patch,
                                           sizeof(arena_stubs[i].patch));
             }
-            return;
+            if (!getenv("PBL_SBL1_TZ_ABL")) {
+                return;  /* stubs applied; nothing else to watch */
+            }
+            /* else keep ticking to catch the SBL1 park below */
         }
     }
+
+    /* SBL1 reached its final MMU-teardown park: reset into the real TZ at EL3. */
+    if (getenv("PBL_SBL1_TZ_ABL") && !sbl1_tz_done &&
+        !is_a64(env) && pc == SBL1_PARK_VA) {
+        sbl1_tz_done = true;
+        async_safe_run_on_cpu(first_cpu, sbl1_to_tz, RUN_ON_CPU_NULL);
+        return;  /* tz_handoff_timer takes over from here */
+    }
+
     timer_mod(arena_patch_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
 }
 
@@ -786,6 +811,58 @@ static void tz_reset(void *opaque)
     }
 
     cpu_set_pc(CPU(cpu), entry);  /* AArch64 EL3 (cortex-a53 reset state) */
+}
+
+/*
+ * Hand control from the parked SBL1 (secure EL1 AArch32) to the real TZ monitor
+ * at EL3. SBL1 has already loaded tz/qsee (0x86500000), DevCfg and abl
+ * (0x8f600000) into DDR and provisioned SMEM/config for real. cpu_reset drops
+ * the a53 back to its AArch64-EL3 cold state without touching RAM or device
+ * state, so all of that survives; we then point the reset PC at the TZ entry and
+ * arm the same QSEE->abl handoff as PBL_TZ_ABL. Unlike tz_reset we do NOT
+ * synth_smem / reload DevCfg -- SBL1's genuine state is the whole point. The
+ * config-id / clock-vote seeds tz_reset needs are provided by SBL1; force them
+ * only if asked (PBL_TZ_SEED), for an A/B against SBL1's real state.
+ */
+static void sbl1_to_tz(CPUState *cs, run_on_cpu_data data)
+{
+    const char *ent = getenv("PBL_TZ_ENTRY");
+    uint64_t entry = ent ? strtoull(ent, NULL, 0) : 0x86500000;
+    const char *park = getenv("PBL_TZ_QSEE_PARK");
+
+    cpu_reset(cs);  /* a53 -> AArch64 EL3 cold state; DDR/SMEM/devices persist */
+
+    if (getenv("PBL_TZ_SEED")) {
+        uint32_t cfg_id = 0x200b0000;
+        uint32_t vote = 0x00000100;
+        cpu_physical_memory_write(0x0194d000, &cfg_id, sizeof(cfg_id));
+        cpu_physical_memory_write(0x01845004, &vote, sizeof(vote));
+    }
+
+    /*
+     * QSEE's service registry (header at 0x866140f0, count at +0xc, entries at
+     * +0x18 stride 0x78). The cold-init registration that sets a sane count
+     * (1..0xb) does not run in this env. In a clean-DDR TZ boot the count reads
+     * 0 and QSEE's lookup (0x86577820) harmlessly reads one entry and returns;
+     * but SBL1 leaves DDR garbage here, so the count is huge and the lookup
+     * walks off into unmapped memory -> data abort loop. Restore the clean
+     * empty-registry state SBL1 overwrote (opt-in A/B via PBL_TZ_REGZERO).
+     */
+    if (getenv("PBL_TZ_REGZERO")) {
+        uint8_t zeros[0x20] = {0};
+        cpu_physical_memory_write(0x866140f0, zeros, sizeof(zeros));
+    }
+
+    tz_abl_entry = 0x8f600000;  /* abl entry SBL1 loaded */
+    if (park) {
+        tz_qsee_park = strtoull(park, NULL, 0);
+    }
+    tz_skip_registry_park();
+    tz_handoff_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, tz_handoff_tick, NULL);
+    timer_mod(tz_handoff_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+
+    cpu_set_pc(cs, entry);  /* TZ EL3 cold-init entry */
+    tb_flush(cs);
 }
 
 /*
