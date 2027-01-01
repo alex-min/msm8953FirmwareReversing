@@ -4349,12 +4349,21 @@ problem.
 > working early heap). Its backing region comes from `0x804cf78` (region-type lookup); a base
 > of 0 means that region is unprovisioned. It is **plausible but not yet proven** that devcfg's
 > `0xd` is this heap's alloc failing (the `R10=0x01000001` at the raise is consistent but may
-> be stale). **Next, to confirm:** spin-stub inside `0x804b168` to find which of its early
-> sub-calls (`0x804ade0`/`0x804a59c`/`0x804a7b4`/`0x804dc60`) returns `0xd`, and whether it
-> routes through `0x804cb64`/`0x804d0a0` on the `0x863000c0` heap. If so, the fix is to back
-> that region (what `0x804cf78` resolves) so the image-load heap initialises; otherwise the
-> `0xd` is a devcfg-specific validation error to be read at that sub-call. Either way the aim is
-> the same: devcfg loads → remaining images → the TZ jump that sets `[0x86513198]`.
+> be stale). Two `0xd`-returning sites in the loader (`0x804a1de`/`0x8049c6a`, a
+> `[region+0x34] & 0x2a` permission-flag check) were **ruled out** with spin stubs — neither
+> fires — so the `0xd` is computed/propagated from a deeper callee, not those flag checks.
+
+> [!caution] Probing caveat (costly mistake avoided). `0x804b168` is called **once per image**,
+> so a first-hit spin stub inside it freezes on **QSEE's** (successful, image 1) invocation,
+> **not devcfg's** (image 2) — a plain byte-patch spin cannot select the 2nd call. (An earlier
+> "all pre-branch sub-calls return 0" reading was QSEE's, not devcfg's, and is discarded.) To
+> pinpoint devcfg's `0xd`, the trap must be **conditional on the 2nd invocation** (or on the
+> image id in `fp`): e.g. a small invocation counter in the machine, or a gdb breakpoint with
+> an ignore-count. The confirmed facts stand: on the PBL path SBL1 loads QSEE then fails the
+> **devcfg** load in `0x804b168` with `0xd` before any hashing; the aim is devcfg loads →
+> remaining images → the TZ jump that sets `[0x86513198]`. The reusable `PBL_SPIN_ERR` /
+> `PBL_SPIN_CTX` opt-in spin stubs stay in `qemu/msm8953.c`; the per-call S/F probes were
+> removed after use.
 
 > [!warning]
 > The `PBL_SBL1_BOOT` direct-entry path (`sbl1_reset` jumps straight to SBL1 `0x08008010`) is
