@@ -4534,6 +4534,63 @@ i.e. SBL1 tears down its MMU/caches and **spins** — it does **not** branch to 
 > `PBL_TZ_ABL` trampoline carry abl. Do **not** stub the world switch. Then: abl runs → USB →
 > fastboot.
 
+### Full TZ now executes on top of a real SBL1 boot (`PBL_SBL1_TZ_ABL`) (2027-01-01)
+
+~research #tz #qsee #el3 #handoff #abl
+
+The integration above is built (`qemu/msm8953.c`, `sbl1_to_tz` + the `arena_patch_tick`
+park-watch) and **works**. Invocation:
+```
+PBL_SBL1_TZ_ABL=1 PBL_TZ_SEED=1 PBL_QFPROM=dumps/qfprom.bin PBL_EMMC=dumps/emmc.img \
+  qemu-system-aarch64 -M msm8953 -nographic -bios dumps/msm8953.bootrom.bin
+```
+At SBL1's `0x2244dc` park the machine `cpu_reset`s the a53 to its AArch64-EL3 cold state (RAM,
+SMEM, devices persist), points the reset PC at the TZ entry `0x86500000`, and arms the existing
+`tz_handoff` (QSEE→abl) trampoline. Confirmed with `gdb-multiarch`: after `SBL1, End` the CPU
+is `a64=1` running QSEE — **the first time the real EL3/QSEE firmware executes on top of a
+genuine SBL1 boot** (not hand-synthesised state). This clears the central "with full TZ"
+requirement for execution; abl does not yet boot because QSEE cold-init hits the wall below.
+
+**QSEE cold-init dependency chain (from here).** Two surfaced so far:
+
+1. *DevCfg config-id + apps clock vote* (`PBL_TZ_SEED`). Without them QSEE parks at an early
+   error at `0x86540530` (the second of two asserts in the init at `0x865404d0`: the call
+   `0x8654026c` returns nonzero). Seeding the config-id at `0x0194d000` (`0x200b0000`) and the
+   `gcc_prng_ahb_clk` vote at `0x01845004` bit8 — the same values `tz_reset` seeds — advances
+   QSEE well past it. SBL1 evidently does not leave these where QSEE reads them in this path;
+   why (and whether SBL1 writes them elsewhere) is open. `PBL_TZ_SEED` gates it for an A/B.
+
+2. *Service-registry init* (the current wall). With the seeds, QSEE reaches a data-abort **loop**:
+   - First fault (caught by breaking the EL1 vector entry `0x865428c8` on a frozen start):
+     `ELR_EL1=0x86577820`, `ESR_EL1=0x96000007` (data abort, **translation fault L3, read**),
+     `FAR_EL1=0x86700058`.
+   - `0x86577820` is the registry **lookup** loop: header at `0x866140f0`, count at `+0xc`
+     (valid range `1..0xb`, else the assert-park at `0x86577844` that `tz_skip_registry_park`
+     NOPs), entries at `+0x18` stride `0x78`. The count is **garbage-large**, so the loop walks
+     ~8000 entries off the mapped region into unmapped `0x86700058`.
+   - The count is written by `registry_init(src)` at **`0x86577238`**: `if (src) memcpy(0x866140f0,
+     src, 0x558)` (`bl 0x8658a994`). `src` is the function's arg0 — a ~`0x558`-byte config blob
+     the caller supplies. In the SBL1 path that blob carries the garbage count.
+   - Why it loops forever: the EL1 abort handler (`0x865428c8` → context-save at `0x86542900`)
+     cannot resolve an unmapped read, so it `eret`s back to `0x86577820`, which re-faults. (When
+     the faulting SP is itself near the bottom of the mapped region the handler's own
+     `sub sp,#0x130; stp` underflows below `0x86500000` and faults too — a second recursion.)
+   - `PBL_TZ_REGZERO` zeros the stale header at handoff time, but QSEE's own `registry_init`
+     **overwrites it afterward** (the first fault is unchanged with it on), so the real fix is the
+     blob source, not a poke.
+
+> [!caution] Not an exploit and not "done". QSEE executes but does not complete cold-init; abl
+> still does not boot. `PBL_TZ_SEED`/`PBL_TZ_REGZERO` are provisioning/diagnostic A/B gates, not
+> a bypass of any TZ check.
+
+**Next:** find the **caller of `0x86577238`** and what pointer it passes as the registry source
+blob — why that `~0x558`-byte blob has a sane count in a clean-DDR TZ boot (`tz_reset` path
+reaches the QSEE park `0x86544b94`) but garbage under SBL1's real DDR state. Either a
+QSEE-config structure SBL1 should have provisioned differently, or a pointer QSEE computes from
+SMEM/DevCfg that resolves differently here. Fix the source so the count is valid (`1..0xb`);
+then QSEE should reach its terminal park and the `tz_handoff` trampoline erets to abl
+non-secure → abl runs → USB → fastboot. Do **not** patch past the lookup.
+
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
 `dumps/*.mbn` and which one carries `5` for SBL1's devcfg slot: (a) is `dumps/devcfg.mbn`
