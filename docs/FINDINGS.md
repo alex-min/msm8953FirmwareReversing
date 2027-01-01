@@ -4621,6 +4621,31 @@ finishes cold-init and parks, and the `tz_handoff` trampoline erets to abl non-s
 → USB → fastboot. Do **not** patch past the lookup. (Because the gap is the monitor's `x0` input,
 the same `x0`/blob would also fix the synth `PBL_TZ_ABL` path.)
 
+> [!success] **Fix mechanism proven; QSEE advances.** `PBL_TZ_X0CFG` points `x0` at a zeroed
+> scratch blob (an *empty* registry, count 0 — the clean-boot state). Verified by gdb that `x0`
+> at the entry becomes the monitor's memcpy source, and headless that QSEE **no longer
+> fault-loops**: it runs much further and parks **cleanly** at `0x86577330` (a `b .`), the point
+> where a service lookup for **key 5** (`0x865773bc`) returns not-found on the empty registry.
+> So a sane `x0` removes the data abort; the remaining need is the **real** registry content.
+>
+> The boot-param/registry blob is `0x558 = 0x18` header + **11 × `0x78`** entries (count `1..0xb`
+> at `+0xc`; each entry's id is its first word, read by the lookup at `0x86614108 + i·0x78`). To
+> pass the key-5 lookup the blob must carry an entry with id `5` (and enough of its `0x78`-byte
+> body that the caller's post-lookup use of it does not fault). That real blob is what SBL1
+> assembles for the handoff. **Next:** obtain it — find where SBL1 builds the `~0x558` QSEE
+> boot-param/registry (it drives `x0`/`r0` at SBL1's `0x86500000` handoff; candidate sources: a
+> DevCfg-derived table or an SMEM item at `0x86300000`) and either point `x0` there in
+> `sbl1_to_tz` or reconstruct it. Crafting a minimal `{count=1, id=5}` entry is a useful probe of
+> the next blocker but is not the real registry.
+>
+> Probe result (`PBL_TZ_X0KEY5`, runtime-checked): with `entry[0].id = 5` the key-5 lookup does
+> reach its **found** path (`0x8657783c`) — a real entry satisfies it. Two notes: the copied
+> `count` at `[0x866140fc]` reads back `0` even when the blob's `+0xc` is `1` (the lookup still
+> checks `entry[0]` unconditionally and matches on id, so the count field looks QSEE-managed, not
+> a verbatim blob copy), and headless the boot still parks at `0x86577330` — cold-init performs
+> **further service lookups for other keys** that a one-entry registry cannot satisfy. So the
+> full real registry (all of SBL1's service entries) is required, not a single patched id.
+
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
 `dumps/*.mbn` and which one carries `5` for SBL1's devcfg slot: (a) is `dumps/devcfg.mbn`

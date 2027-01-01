@@ -867,6 +867,14 @@ static void sbl1_to_tz(CPUState *cs, run_on_cpu_data data)
         uint64_t scratch = as ? strtoull(as, NULL, 0) : 0x87000000;
         uint8_t zeros[0x558] = {0};
         cpu_physical_memory_write(scratch, zeros, sizeof(zeros));
+        /* Probe (PBL_TZ_X0KEY5): a minimal registry of one entry id=5, to see
+         * what the key-5 lookup's caller does once the entry is found. Not the
+         * real registry -- a diagnostic to map the next blocker. */
+        if (getenv("PBL_TZ_X0KEY5")) {
+            uint32_t one = 1, id = 5;
+            cpu_physical_memory_write(scratch + 0xc, &one, sizeof(one));
+            cpu_physical_memory_write(scratch + 0x18, &id, sizeof(id));
+        }
         ARM_CPU(cs)->env.xregs[0] = scratch;
     }
 
