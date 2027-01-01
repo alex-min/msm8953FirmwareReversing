@@ -4365,6 +4365,61 @@ problem.
 > `PBL_SPIN_CTX` opt-in spin stubs stay in `qemu/msm8953.c`; the per-call S/F probes were
 > removed after use.
 
+### Session handover: devcfg `0xd` is a callee return, and the REA-gdb fix (2027-01-01)
+
+~research #handover #sbl1 #devcfg
+
+> [!success]
+> **All 12 literal `movs r0,#0xd` sites are ruled out — devcfg's `0xd` is a value returned by a
+> callee of the loader `0x804b168` and propagated up.** Enumerated every `movs r0,#0xd` in
+> `sbl1.mbn` with capstone (12 sites: `0x8018ab4 0x8018c58 0x8018d56 0x8018d6a 0x8018d7e
+> 0x801da4c 0x801e3a8 0x803d0c8 0x8042a0e 0x8049098 0x8049c6a 0x804a1de`), breakpointed them all
+> with `gdb-multiarch`, and confirmed **none fire** on the PBL path: the boot stops at the error
+> recorder `0x08022ce8` (`R02=0x3700000d`, `R04=0x0805e204` = the devcfg descriptor,
+> `R14=0x08021c09`). So the `0xd` enters `r0` as a **callee's return value**, not a literal.
+
+This sidesteps the earlier "can't select the 2nd invocation" problem entirely: **QSEE's load
+succeeds**, so QSEE never executes a `movs r0,#0xd`; the first such site to fire on the whole
+boot would be devcfg's — and none do. The loader `0x804b168`'s direct callees and their return
+sites (the next breakpoint targets), from capstone:
+
+| callee | return site | | callee | return site |
+|---|---|---|---|---|
+| `0x804a48c` | `0x804b1a0` | | `0x804a8e2` | `0x804b21c` |
+| `0x804ade0` | `0x804b1a6` | | `0x804b2d8` | `0x804b248`/`0x804b288` |
+| `0x804a59c` | `0x804b1bc` | | `0x804ae6a` | `0x804b25c` |
+| `0x804a7b4` | `0x804b1cc` | | `0x804af08` | `0x804b29c` |
+| `0x804dc60` | `0x804b1ea` | | `0x804dd5c`/`0x804dcfc` | (helpers) |
+| `0x804b550` | `0x804b1f4` | | `0x804db44` | `0x804b2ba` |
+| `0x804aa24` | `0x804b20a` | | | |
+
+devcfg descriptor `@0x0805e204` (words): `+0x00=0x15 +0x04=0 +0x08=0x1b +0x0c=1 +0x10=5 (id)
++0x14=1 +0x18=1`, rest 0, `+0x3c→0x08054365` = `"DEVCFG Image Loaded"`.
+
+**Next session, step 1 — finish the devcfg trace.** With REA's gdb now on `gdb-multiarch`
+(below), breakpoint the callee-return sites above (≤6 per run, a53 hw-bp limit) plus the
+recorder `0x08022ce8` as backstop; at each stop read `monitor info registers` and find the
+return where `R00=0xd` on devcfg's path (QSEE's passes return 0). That callee is the culprit;
+then decide whether it is the unprovisioned `0x863000c0` image-load heap (base 0, via
+`0x804cf78`) or a devcfg-specific validation, and provide the missing resource (upstreamable,
+not a stub). Then: devcfg loads → remaining images → the SBL1→TZ jump that sets `[0x86513198]`
+→ QSEE cold-init → abl + USB/fastboot.
+
+> [!note] Tooling for the next session.
+> - **Debugger:** `gdb-multiarch` is the only gdb that speaks this aarch64 QEMU target. REA's
+>   bundled gdb is `x86_64-linux-gnu` and cannot. Fixed by setting `REA_GDB_COMMAND` in the
+>   `rea` server's `env` in `~/.claude.json` to `/home/alex/.local/bin/gdb-multiarch`
+>   (REA reads it at process start — **needs a Claude Code restart to take effect**).
+> - **Reading AArch32 state:** gdb's `$pc`/`$r0` are garbage while the CPU is in AArch32. Use
+>   gdb's `monitor info registers` (passes through to QEMU) for the true `R00`–`R15`.
+> - `hbreak *0xVA` fires reliably; `continue` advances to the next breakpoint across the whole
+>   boot. Single-stepping past a bp in AArch32 is unreliable — place the bp at the exact PC you
+>   want and read there. The recorder `0x08022ce8` fires **exactly once** (devcfg only): a good
+>   backstop so `continue` always returns.
+> - **Invocation:** `PBL_QFPROM=dumps/qfprom.bin PBL_EMMC=dumps/emmc.img qemu-system-aarch64
+>   -M msm8953 -nographic -S -gdb tcp::1234 -bios dumps/msm8953.bootrom.bin` (boot to the wall
+>   ~20–26 s). `PBL_UART_TRACE=1` shows the `B -` boot log.
+
 > [!warning]
 > The `PBL_SBL1_BOOT` direct-entry path (`sbl1_reset` jumps straight to SBL1 `0x08008010`) is
 > **not** the authentic path and is a dead end: it sets ELR/SPSR but leaves the PBL→SBL1
