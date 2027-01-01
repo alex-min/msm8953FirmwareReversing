@@ -4728,11 +4728,18 @@ at `0x866113b0` indexed `0..7` — i.e. per-core state (MSM8953 has 8 cores). Th
 `max_cpus = 1`. So the mask comes back empty (not even bit0/boot-CPU set) and the enumeration
 hangs.
 
-**Next (open):** determine why `0x865a2808(0x37)` returns a `0` CPU mask — whether the per-CPU
-context at `[0x86600180]` is simply uninitialised for the boot core (a cold-init step not run), or
-whether this enumeration genuinely needs the other MSM8953 cores present (a machine `max_cpus`
-change + secondary-CPU bring-up). Read `[0x86600180]` and the flag `[0x8661b030]` at the park to
-disambiguate. This CPU-mask loop stands between QSEE cold-init and the abl handoff.
+Disambiguated at the park: the per-CPU context array **exists** (`[0x86600180] = 0x866fb000`, not
+null), the flag `[0x8661b030] = 0`, and the core byte-table `0x866113b0` is all `0xff`
+(uninitialised sentinels). So this is **not** a null-context fault — the structures are present but
+`0x865a2808(0x37)` still computes an empty mask (not even bit0/boot-CPU).
+
+**Next (open):** trace the selector-`0x37` path inside `0x865a2808` to its return and find what it
+reads to build the mask — most likely a core-present/core-count **hardware register** our model
+does not back (same failure shape as the `0x0194d000` config-id, which returned 0 until
+provisioned), or an "online CPU" bitmap that a per-core check-in should set. If it is a register,
+provision it (the faithful fix); if it truly needs the other 7 MSM8953 cores, that is a machine
+`max_cpus` bump + secondary bring-up. This CPU-mask loop stands between QSEE cold-init and the abl
+handoff.
 
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
