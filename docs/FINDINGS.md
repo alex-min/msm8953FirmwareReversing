@@ -4733,13 +4733,26 @@ null), the flag `[0x8661b030] = 0`, and the core byte-table `0x866113b0` is all 
 (uninitialised sentinels). So this is **not** a null-context fault — the structures are present but
 `0x865a2808(0x37)` still computes an empty mask (not even bit0/boot-CPU).
 
-**Next (open):** trace the selector-`0x37` path inside `0x865a2808` to its return and find what it
-reads to build the mask — most likely a core-present/core-count **hardware register** our model
-does not back (same failure shape as the `0x0194d000` config-id, which returned 0 until
-provisioned), or an "online CPU" bitmap that a per-core check-in should set. If it is a register,
-provision it (the faithful fix); if it truly needs the other 7 MSM8953 cores, that is a machine
-`max_cpus` bump + secondary bring-up. This CPU-mask loop stands between QSEE cold-init and the abl
-handoff.
+It is an SMP/CPU-enumeration step. `0x865a2808` tail-reaches `0x86544b08`, QSEE's cold-init **tail**
+function, which loops `w19 = 0..7` over cores (skipping the current one), queries each core's
+online state via `0x86591778` (reads the per-CPU struct `[0x86600180] + cpu*0x28`, fields
+`+0xa8/+0xb0/+0xb4`, returns 1 when its counters match), builds `1<<cpu` into a mask, and then
+**ends exactly at the handoff park `0x86544b94`** (`tz_qsee_park`). So finishing this CPU loop is
+what would reach the abl handoff. With `max_cpus = 1`, no other core is online, the mask is empty,
+and a bit-scan loop at `0x86543778` (exit needs a set bit of `w8`; `w8 = 0` confirmed) spins.
+
+Backtrace at the hang: `0x86542504 → 0x86548d30 → 0x8658a860 → 0x86543b84 → (hang fn, pc
+0x86543778)`. Note `x30 = 0x8654372c`, not `0x86543768` — so the bit-loop is entered by a path the
+linear disasm does not capture (a branch target, not the `0x86543764` call site), so the exact
+mask computation must be pinned by **single-stepping** the chain from `0x86542504`, not read
+statically.
+
+**Next (open):** single-step `0x86542504`→…→`0x86543b84` (or break `0x86591778` and read its
+per-CPU inputs) to learn exactly what online-CPU condition QSEE's cold-init tail requires. Then
+decide the faithful fix: provision the per-CPU state at `[0x86600180]+cpu*0x28` so `0x86591778`
+reports the needed cores online, or bump the machine to MSM8953's 8 cores with secondary
+bring-up. Clearing this loop lets `0x86544b08` reach `0x86544b94`, where `tz_do_handoff` already
+fires the abl trampoline. This is the last known QSEE cold-init wall before the abl handoff.
 
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
