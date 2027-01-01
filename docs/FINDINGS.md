@@ -4590,22 +4590,36 @@ requirement for execution; abl does not yet boot because QSEE cold-init hits the
 The monitor builds QSEE's boot arg at **`0x86500ccc`** (called from `0x86500210`): it `memcpy`s
 `0x558` bytes (`0x86507268` is a plain memcpy) from the pointer in `[0x86513198]` into the buffer
 `0x865131a8` (inside the monitor's `0x86513000` struct), then repoints `[0x86513198]` at
-`0x865131a8`. The image at `0x865131a8` is zero, so the `0xea0000xx`-looking bytes (count word
-`[+0xc]=0xea000078`) are copied in at runtime from `[0x86513198]`'s **pre-builder source** — a
-value set even earlier in the monitor's EL3 cold-init, the same in both paths.
+`0x865131a8`. The image at `0x865131a8` is zero.
+
+**Root cause, confirmed.** Breaking the monitor `memcpy` (`0x86500cfc`) shows `src = 0x0`,
+`len = 0x558`: the monitor copies QSEE's boot-param/registry blob **from VA `0x0`** — the BootROM
+alias, whose first words are the AArch32 reset-vector branches (`0xea000022`, `0xea000070`, …,
+the exact `0xea0000xx` seen in the registry, count word `[+0xc]=0xea000078`). `src` is `[0x86513198]`,
+which is **`0`** because it is the **reset-time `x0`** handed to the TZ EL3 entry: the monitor
+prologue stashes it (`0x86500004 msr tpidrro_el0, x0`; restored `0x86500010`) and later latches it
+to `[0x86513198]`. Our `sbl1_to_tz`/`tz_reset` set the TZ entry PC but `cpu_reset` leaves `x0 = 0`,
+so the monitor reads boot params from address 0. This is exactly the
+[[The SBL1 → TZ handoff contract]] `x0` input documented in `el3_emulation_strategy.md` (the
+2026-12-31 correction already names `[0x86513198]` the device-config pointer that is "normally set
+by the SBL1→TZ handoff" and is `0` in the direct TZ boot).
 
 > [!caution] Not an exploit and not "done". QSEE executes but does not complete cold-init; abl
 > still does not boot. `PBL_TZ_SEED`/`PBL_TZ_REGZERO` are provisioning/diagnostic A/B gates, not
 > a bypass of any TZ check.
 
-**Next:** trace `[0x86513198]`'s **pre-builder source** — find the monitor code that sets it
-before `0x86500ccc` runs (upstream of the caller `0x86500210`), and what region it points at
-(a secure-config/DevCfg/boot-param area the monitor reads). That region holds the `~0x558`-byte
-QSEE boot-param/registry blob; in real hardware its count is `1..0xb`, here it is branch-table
-garbage, so the monitor is reading an unprovisioned/mis-modelled source. Provision that source
-(do **not** patch past the lookup). Then QSEE should finish cold-init, reach its terminal park,
-and the `tz_handoff` trampoline erets to abl non-secure → abl runs → USB → fastboot. Because the
-gap is in the monitor, fixing it helps the synth path too.
+**Next — wire SBL1's real config pointer into `x0` at the handoff.** The prerequisite the el3
+note flagged ("run SBL1 to the handoff, blocked at its keymaster-load halt") is now met: the
+devcfg GUID fix lets SBL1 run to completion. So the fix is no longer to hand-harvest a blob —
+`sbl1_to_tz` should pass the **config-blob pointer SBL1 prepares for TZ** as `x0` (low 32 bits =
+SBL1's `r0` at its `0x86500000` handoff; SBL1's three `0x86500000` literals are at `0x080422cc`
+and `0x0804ebf0`/`0x0804ebf4`). Steps: (a) find SBL1's QSEE-exec handoff site and the `r0`
+(config pointer, into SBL1 RAM / SMEM `0x86300000`) it materialises; (b) in `sbl1_to_tz` set that
+into `x0` before the eret to the TZ entry (instead of the `cpu_reset` zero). Then the monitor
+copies the **real** `0x558` registry (count `1..0xb`), the lookup at `0x86577820` succeeds, QSEE
+finishes cold-init and parks, and the `tz_handoff` trampoline erets to abl non-secure → abl runs
+→ USB → fastboot. Do **not** patch past the lookup. (Because the gap is the monitor's `x0` input,
+the same `x0`/blob would also fix the synth `PBL_TZ_ABL` path.)
 
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
