@@ -4308,16 +4308,31 @@ something QSEE builds from DevCfg on its own. **Two fixes, by fidelity:**
   halt, like the harvested SMEM), or to find SBL1's config-assembly routine and what DevCfg
   nodes it reads.
 
-### Corrected: with the committed stubs, SBL1 halts early at sbl1_mc.c:355 (2027-01-01)
+### The authentic path is the full PBL→SBL1 chain, not the direct SBL1 entry (2027-01-01)
+
+> [!success]
+> **Run the full PBL→SBL1 chain (`pbl_reset`), not the `PBL_SBL1_BOOT` direct-entry shortcut.**
+> `-bios dumps/msm8953.bootrom.bin PBL_QFPROM=dumps/qfprom.bin PBL_EMMC=dumps/emmc.img` (no
+> `PBL_SBL1_BOOT`) runs the real BootROM, which authenticates SBL1 and **hands off the genuine
+> entry state**. That SBL1 runs its true init — reads the **CDT** (`CDT version:3, Platform
+> ID:11, Major ID:1`), PMIC/charger, `clock_init` — then **`QSEE Image Loaded (1518752
+> Bytes)`** (verified: `0x86500000`=`0xd518d09e` EL3 monitor, `0x86540000` QSEE body both
+> populated), builds SMEM (`sbl1_pcba_config_smem`, `sbl1_ddr_sorting_result_smem`), and halts
+> at the **next** image load: `Error code 3700000d at boot_config.c Line 227`. This is *far*
+> past the direct-entry wall, and it loads QSEE to the right place — so the authentic SBL1→TZ
+> handoff that sets `[0x86513198]` (frontier 3) is now only a few image-loads away.
+> `[0x86513198]` is still 0 at this halt because the handoff happens *after* all images load.
 
 > [!warning]
-> The memory note and [[Authentic PBL→SBL1 boot]] named the **keymaster load** as the SBL1
-> frontier. That state was reached with *extra temporary* arena-patch spin stubs. With only
-> the **committed** stubs (DDR params/training, sbl1_mc:1462, CPR, HLOS, clk-verify), the
-> reproducible wall is **earlier**: `PBL_SBL1_BOOT=1 PBL_EMMC=dumps/emmc.img` prints
-> `Error code 1000001 at sbl1_mc.c Line 355` and parks. At that point TZ is **not** resident
-> at `0x86500000` and no SMEM/config is built — the SBL1→TZ handoff has not happened, so this
-> wall (not keymaster) is what blocks the authentic path and, through it, frontier 3.
+> The `PBL_SBL1_BOOT` direct-entry path (`sbl1_reset` jumps straight to SBL1 `0x08008010`) is
+> **not** the authentic path and is a dead end: it sets ELR/SPSR but leaves the PBL→SBL1
+> handoff registers unset, so SBL1's early main threads a **garbage context (`r0=0x1d3`, the
+> SVC-CPSR constant)** and parks at `Error code 1000001 at sbl1_mc.c Line 355`. Confirmed with
+> the spin stubs below and an A/B sweep (default / `PBL_NO_HLOS_STUB` / `PBL_NO_MC_STUB` all
+> hit line 355 identically — it is early, before those stub sites). The keymaster frontier the
+> notes describe was a *different*, also-direct-entry state reached with extra temporary stubs;
+> neither is the authentic chain. **Investigate `boot_config.c:227` on the PBL path instead.**
+> The line-355 trace is kept below only as a record of the dead-end diagnosis.
 
 The boot log ends `… elf_segs_hash_verify_entry … SBL1, Start → Error code 1000001 at
 sbl1_mc.c Line 355`. Verified live that **all committed arena stubs apply** (e.g. the HLOS
