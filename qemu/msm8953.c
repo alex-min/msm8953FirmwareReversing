@@ -358,6 +358,12 @@ static const ArenaStub arena_stubs[] = {
      * null-context guard fn (0x08047788) so the monitor can read r0 (=arg0) and
      * [r0+0x30] and see which guard would fire.  `fe e7` = Thumb b .  */
     { 0x08047788, {0x70,0xb5,0x9e,0xb0}, {0xfe,0xe7,0x9e,0xb0}, "!PBL_SPIN_CTX" },
+    /* Diagnostic (PBL_SPIN_QSEE): spin at SBL1's QSEE-launch transfer sites so a
+     * debugger can read R0 (the config/boot-param pointer handed to TZ as x0)
+     * with the frame intact. 0x080421fc = blx r1 (2-byte); 0x08042232 =
+     * blx 0x0800831c (4-byte, the AArch32->AArch64 EL3 switch). `fe e7` = Thumb b . */
+    { 0x080421fc, {0x88,0x47,0x09,0xb0}, {0xfe,0xe7,0x09,0xb0}, "!PBL_SPIN_QSEE" },
+    { 0x08042232, {0xc6,0xf7,0x74,0xe8}, {0xfe,0xe7,0x74,0xe8}, "!PBL_SPIN_QSEE" },
 };
 static QEMUTimer *arena_patch_timer;
 

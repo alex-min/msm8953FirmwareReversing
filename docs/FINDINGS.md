@@ -4659,13 +4659,32 @@ AArch32→AArch64 EL3 switch; the literal is `0` in the static image). If this w
 > executed QSEE handoff; the static match was misleading. The real path that logs "QSEE Execution"
 > and sets the TZ `x0` is elsewhere and is still **open**.
 
-**Next (open):** find SBL1's *executed* QSEE handoff. Approach: put a `hbreak` on the boot-log
-milestone writer for "QSEE Execution" (or single-step from the `SBL1, End` neighbourhood backward),
-or add a harness tap that logs `r0` at whatever site actually `blx`es the `0x0800831c`-style
-AArch64 switch, during a real SBL1 run. That `r0` (zero-extended → `x0`) points at the real
-`0x558` boot-param/registry blob (count `1..0xb`, an id-`5` entry). Wire that pointer into `x0` in
-`sbl1_to_tz`. Until then, `PBL_TZ_X0CFG` (empty registry) is the best available and gets QSEE to a
-clean park at `0x86577330`.
+**Executed QSEE handoff — fully traced (2027-01-01).** The function logging "QSEE Execution"
+starts at `0x0804210a`; `0x0804214e cbz r0, 0x08042156` **skips** the `0x08042150` log call (so a
+breakpoint there misses — the function *is* run). It builds a launch descriptor (copied to
+`r4=0x00227f10`: `{entry=0x86500000, _, type=2, …}`), and for `type==2` does `blx 0x0800831c` at
+**`0x08042232`** with `r0=0x86500000` (entry), `r1=0x08069c48`. `0x0800831c` is `ldr pc,[pc,#-4]`
+→ the **runtime** switch routine at **`0x002244f0`** (RAM, beside the SBL1 park). That routine:
+`mov r4,r1` … `mov r0,r4` (`r0 ← r1`) then `b 0x0022446c` into the AArch32→AArch64 EL3 entry — so
+**TZ's AArch64 `x0` = SBL1's `r1` = `0x08069c48`**, and the jump target is `r0`'s entry.
+(Captured with a harness spin-stub `PBL_SPIN_QSEE` at `0x08042232` + `monitor info registers`;
+gdb cannot single-step the initial AArch64→AArch32 `eret`, so AArch32 register capture must use a
+spin-stub, not a breakpoint.)
+
+> [!warning] **But the real `x0` target is an empty registry here too.** `0x08069c48` is an SBL1
+> boot-info struct; at the handoff `[0x08069c48+0xc] = 0` (the registry count) and
+> `[+0x18] = 0` (entry[0].id). So the monitor's `0x558` copy from the *genuine* `x0` yields
+> count-0 / id-0 — the same empty registry as `PBL_TZ_X0CFG`, and the key-5 lookup still parks at
+> `0x86577330`. The pointer is now known and faithful, but **SBL1 does not populate the service
+> entries** in this emulation. That is the real remaining gap.
+
+**Next (open):** find SBL1's QSEE service-registry **builder** — the code that fills
+`0x08069c48`'s `+0xc` count and the `0x78`-stride entries (incl. id 5) before the handoff. It is
+upstream of `0x0804210a` (where `r5`/`r1` are set up). Determine its source (a QSEE-services table
+from DevCfg, a built-in list, or an SMEM item) and why it leaves count 0 here — a step that did
+not run, or a data source the emulation does not provide. Once the entries are built,
+`sbl1_to_tz` should set `x0 = 0x08069c48` (the faithful pointer) and QSEE cold-init should pass
+the lookups. Until then `PBL_TZ_X0CFG` (empty registry) gets QSEE to the clean `0x86577330` park.
 
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
