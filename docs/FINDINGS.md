@@ -4477,7 +4477,43 @@ path cross-checks the image's declared id/version against the descriptor.
 > partition SBL1 matches for devcfg carry `devcfg.mbn`), not the firmware. This retires the
 > provenance worry — the dumps are a matched set (all `HW_ID=000460E1`, `OEM_ID=0`).
 
-**Next session, step 3 — fix the devcfg slot.** Determine the embedded id/version of each
+> [!success] **FIXED & VERIFIED — SBL1 now runs to completion and executes QSEE (the TZ
+> handoff).** Each SBL1 image-load descriptor points at its type GUID via field `+0x38`:
+> `QSEE→[0]`, `RPM→[1]`, `APDP→[8]`, and **`DEVCFG→[9]`** (`0x0805ed05`), **not `[5]`**.
+> `build_emmc.py` had `devcfg.mbn` on `[5]` and `keymaster64.mbn` on `[9]`, so SBL1's devcfg
+> lookup hit keymaster. Swapped (`devcfg→[9]`, `keymaster→[5]`; keymaster isn't in SBL1's
+> descriptor table — TZ loads it later). After rebuilding `dumps/emmc.img`, the PBL→SBL1 boot
+> now logs, in order: `QSEE Image Loaded (1518752)` → **`DEVCFG Image Loaded (34636)`** →
+> `RPM Image Loaded (168980)` → `APPSBL Image Loaded (663596)` → **`QSEE Execution, Start/Delta`**
+> (the authentic SBL1→TZ handoff that runs QSEE and sets `[0x86513198]` — **frontier 3 cleared
+> for real**) → `USB D+ check` → **`SBL1, End`**, with no error. SBL1 version
+> `BOOT.BF.3.3-00228`.
+
+### New frontier: the SBL1→aboot handoff parks instead of entering aboot (2027-01-01)
+
+~research #sbl1 #aboot #abl #handoff
+
+After `SBL1, End` (+ the `Flash Throughput`/`DDR Frequency`/`Core 0 Frequency` stat lines), the
+CPU does **not** enter aboot. It ends up spinning at **`0x002244dc`** (a RAM `b .`), with
+`R10=0x01000001` — the same alloc/error class as the earlier error parks, reached via SBL1's
+crash/reset stub `0x002244bc`. Verified with `gdb-multiarch`:
+- **aboot is loaded and valid**: `dumps/emmc_appsboot.mbn` is ELF32, entry `0x8f600000`, PT_LOAD
+  `paddr=0x8f600000` (in DDR). At runtime `[0x8f600000]=0xea000006` = the ARM `b +0x20` vector —
+  a correct lk/aboot image in place.
+- **but its entry is never reached**: a `hbreak *0x8f600000` is not hit in 40 s; the CPU is
+  already parked at `0x2244dc`.
+
+So SBL1 finishes cleanly but its final control transfer to APPSBL (aboot) does not happen — it
+lands in the reset/park stub. This is the next wall, and it is squarely on-goal (abl boot).
+**Next:** find SBL1's post-`End` hand-control path (the function after the stat prints that
+should jump to `0x8f600000`) and why it diverts to `0x2244bc`/`0x2244dc` — likely the MMU
+teardown / mode or EL transition for entering aboot non-secure, or a monitor/TZ call the
+emulation doesn't complete. Trace from the stat-print site forward (the boot-log "End"/stat
+function) with the `stepi;continue` technique; do not stub the jump. Then: aboot runs → USB →
+fastboot.
+
+**(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
+embedded id/version of each
 `dumps/*.mbn` and which one carries `5` for SBL1's devcfg slot: (a) is `dumps/devcfg.mbn`
 actually a different image (id `0xc`) mis-placed by the GUID guess, and the real id-`5` image
 belongs in `SBL1_GUIDS[5]`? or (b) is the descriptor's expected `5` itself mis-derived (then
