@@ -4706,11 +4706,33 @@ so every config lookup fails. The node `/dev/icbcfg/boot` **exists in `tz.mbn`**
 built-in config tree — 52 `/dev/` nodes), so the data is present; QSEE's DeviceConfig subsystem
 is simply not initialised at runtime here.
 
-**Next (open):** find why QSEE's DeviceConfig source-1 init (`0x8655b264`→`0x8655b130`) leaves
-`[0x86612988]` null — what `0x8655b130` needs from the built-in config descriptor at `0x865fdd38`
-(a QSEE heap allocation, a parse/validation of the `0x200b` blob at `0x865e5160`) that the
-emulation does not satisfy. That is the gate for `/dev/icbcfg/boot` and the secure-memory init,
-which stands between QSEE cold-init and the abl handoff.
+**DeviceConfig gate solved — it is a config-id register compare (2027-01-01).** Source-1 init
+`0x8655b130` walks a descriptor list and stores the handle to `[0x86612988]` **only when**
+`desc->id` (`0x200b`, the built-in descriptor at `0x865fdd38`) equals the halfword at
+`[0x866129a2]`. That halfword is filled by `0x8655b23c`, which reads **4 bytes from MMIO
+`0x0194d000`** (the DevCfg config-id register) into `0x866129a0`. Our model does not back
+`0x0194d000`, so it read 0, the ids never matched, no source registered. The real SoC reports
+`0x200b0000` there. `sbl1_to_tz` now provisions `0x0194d000 = 0x200b0000` (and the apps clock vote
+`0x01845004 = 0x100`) **by default** (opt out `PBL_TZ_NOSEED`; this is hardware-state provisioning,
+not a bypass — the config-id is exactly QSEE's own built-in `0x200b`). Confirmed: the handle then
+reads `0x86612988 = 0x865e5160`, DeviceConfig lookups resolve, and QSEE runs **past** the
+secure-memory panic `0x86540530` to a new site `0x86543778`.
+
+**New wall — QSEE hangs in a CPU-mask bit-loop (2027-01-01, runtime-confirmed).** At `0x86543778`
+QSEE spins in a bounded-looking loop that only exits on a set bit of `w8`
+(`tbnz w8,#0,exit; … w11 = w8 & (w9<<1); cbz w11,loop`). `w8` is the return of `0x865486dc`
+(= `0x865a2808(w0=0x37)`), and at the park **`w8 = 0`** (confirmed) so the loop never exits.
+`0x865a2808` is a per-CPU bookkeeping/dispatch routine: `[0x86600180]` is a per-CPU context array,
+`0x86508220` returns the current-CPU index, and the caller (near `0x86543790`) walks a byte table
+at `0x866113b0` indexed `0..7` — i.e. per-core state (MSM8953 has 8 cores). The machine is
+`max_cpus = 1`. So the mask comes back empty (not even bit0/boot-CPU set) and the enumeration
+hangs.
+
+**Next (open):** determine why `0x865a2808(0x37)` returns a `0` CPU mask — whether the per-CPU
+context at `[0x86600180]` is simply uninitialised for the boot core (a cold-init step not run), or
+whether this enumeration genuinely needs the other MSM8953 cores present (a machine `max_cpus`
+change + secondary-CPU bring-up). Read `[0x86600180]` and the flag `[0x8661b030]` at the park to
+disambiguate. This CPU-mask loop stands between QSEE cold-init and the abl handoff.
 
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each

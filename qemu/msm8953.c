@@ -838,7 +838,18 @@ static void sbl1_to_tz(CPUState *cs, run_on_cpu_data data)
 
     cpu_reset(cs);  /* a53 -> AArch64 EL3 cold state; DDR/SMEM/devices persist */
 
-    if (getenv("PBL_TZ_SEED")) {
+    /*
+     * Provision two SoC config registers our model does not back. 0x0194d000 is
+     * the DevCfg config-id register: QSEE's DeviceConfig source-1 init
+     * (0x8655b264->0x8655b130) only registers its built-in config (storing the
+     * handle at 0x86612988) when the descriptor id (0x200b at 0x865fdd38) equals
+     * the halfword read from 0x0194d000 (via 0x8655b23c's 4-byte load). Unbacked,
+     * that reads 0, no source registers, and every DeviceConfig lookup fails --
+     * e.g. /dev/icbcfg/boot in QSEE's secure-memory init, which then panics. The
+     * real SoC reports 0x200b0000 there; 0x01845004 is an apps clock vote. This
+     * is hardware-state provisioning, not a bypass; opt out with PBL_TZ_NOSEED.
+     */
+    if (!getenv("PBL_TZ_NOSEED")) {
         uint32_t cfg_id = 0x200b0000;
         uint32_t vote = 0x00000100;
         cpu_physical_memory_write(0x0194d000, &cfg_id, sizeof(cfg_id));
