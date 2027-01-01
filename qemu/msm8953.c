@@ -25,6 +25,9 @@
 #include "hw/boards.h"
 #include "hw/arm/boot.h"
 #include "hw/loader.h"
+#include "hw/sysbus.h"
+#include "hw/qdev-properties.h"
+#include "hw/intc/arm_gic.h"
 #include "exec/address-spaces.h"
 #include "sysemu/sysemu.h"
 #include "sysemu/reset.h"
@@ -54,6 +57,16 @@
 
 #define MMIO_BASE  0x00000000   /* catch-all peripheral IO, below RAM/ROM */
 #define MMIO_SIZE  0x10000000
+
+/* GICv2 (MSM8953 "qgic2"): distributor + CPU interface, IRQ count (multiple of 32,
+ * exceeding the SoC's max SPI+32 ~= 346), and CPU count. MSM8953 has 8 cores; the
+ * GIC must be modelled multiprocessor (num-cpu > 1) or QEMU makes GICD_ITARGETSR
+ * RAZ, which QSEE cold-init reads to self-identify its CPU. Only core 0 exists in
+ * this machine, so only its CPU interface is wired. */
+#define GIC_DIST_BASE 0x0b000000
+#define GIC_CPU_BASE  0x0b002000
+#define GIC_NUM_IRQ   512
+#define GIC_NUM_CPU   8
 
 /* FCSEIDR write to NOP out (harness/pbl/address_map.py). */
 #define FCSE_WRITE_OFF  0x0001047c
@@ -984,6 +997,30 @@ static void msm8953_init(MachineState *machine)
     memory_region_init_io(mmio, NULL, &msm8953_mmio_ops, mmio_state,
                           "msm8953.mmio", MMIO_SIZE);
     memory_region_add_subregion_overlap(sysmem, MMIO_BASE, mmio, -1);
+
+    /* GICv2. QSEE cold-init reads GICD_ITARGETSR (distributor +0x800) to learn
+     * which CPU it runs on; a real GIC returns the reading CPU's mask (1<<cpu),
+     * but the catch-all returns 0, so a CPU-id bit-scan in QSEE spins forever.
+     * A real interrupt controller is also needed for peripheral (USB) IRQs.
+     * Mapped at its real addresses, it overlaps the catch-all at default
+     * (higher) priority; it powers up disabled, so no spurious interrupts. */
+    {
+        DeviceState *gic = qdev_new(TYPE_ARM_GIC);
+        SysBusDevice *gicsbd;
+        qdev_prop_set_uint32(gic, "revision", 2);
+        qdev_prop_set_uint32(gic, "num-cpu", GIC_NUM_CPU);
+        qdev_prop_set_uint32(gic, "num-irq", GIC_NUM_IRQ);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(gic), &error_fatal);
+        gicsbd = SYS_BUS_DEVICE(gic);
+        sysbus_mmio_map(gicsbd, 0, GIC_DIST_BASE);
+        sysbus_mmio_map(gicsbd, 1, GIC_CPU_BASE);
+        /* IRQ outputs: [0..num_cpu-1] per-CPU IRQ, [num_cpu..] per-CPU FIQ.
+         * Only core 0 is present, so wire outputs 0 and num_cpu. */
+        sysbus_connect_irq(gicsbd, 0,
+                           qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ));
+        sysbus_connect_irq(gicsbd, GIC_NUM_CPU,
+                           qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_FIQ));
+    }
 
     /* BootROM: read-only (stores into it are dropped, not faulted -- the real
      * block ignores writes, see harness/pbl/rom.py), mapped at 0x100000 and
