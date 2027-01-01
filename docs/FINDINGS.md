@@ -4448,14 +4448,21 @@ embedded id/version is `0xc`, not the `5` SBL1's boot_config assigns to the devc
 takes the non-authenticated `[r8]==1` load path (vs QSEE's working CE-BAM hash-load), and that
 path cross-checks the image's declared id/version against the descriptor.
 
-> [!note] Provenance angle. Inspecting the signed **hash-table metadata** (ph1, the
-> `0x2200000`-flag segment, format v3 — word[1]=3 for every image) of `tz.mbn` and
-> `devcfg.mbn` does not surface `0xc`/`5` at a plainly-named offset, so `0x803a3b4` derives the
-> compared value from it (decode pending). Key open question for the fix: **are all the
-> `dumps/*.mbn` from the same firmware build?** A `0xc`-vs-`5` id/version mismatch would also
-> arise if `dumps/devcfg.mbn` came from a *different* build/device than `sbl1.mbn` — the check
-> exists precisely to reject a mismatched devcfg. Do **not** patch past it (that breaks the
-> "full TZ", no-stub rule); resolve the image instead.
+> [!success] The compared `0xc` is the **SW_ID in devcfg.mbn's signing certificate**. Read the
+> runtime buffers `0x803a3b4` parses: `[r4+0x18]=0x8672c6a8` holds SHA-256 **hashes**, and
+> `[r4+0x10]=0x8672c7a8` is a **DER X.509 cert** (`30 82 04 cc 30 82 03 b4 …`, ASN.1 SEQUENCE
+> len 0x4cc) with a Xiaomi/Beijing subject — i.e. the image's attestation cert. `0x803a3b4`
+> (→`0x804b8e0`) parses that cert and extracts **`SW_ID = 0xc`** (QTI certs carry SW_ID/HW_ID/
+> OEM_ID in OU fields). So devcfg.mbn is a **genuine, correctly-signed** image whose SW_ID is
+> `0xc`, and the secure-boot check rejects it only because the descriptor supplies **expected
+> `5`**. The three-way compare (`full`/`>>16`/`&0xffff`) is the standard SW_ID match. Open fork
+> for the fix: **(A) is `5` the wrong expected value** — i.e. is our emulated boot state feeding
+> the image *index* (`SBL1_GUIDS[5]`, descriptor `[0x0805e204]+0x10=5`) where SBL1 should supply
+> the per-image expected SW_ID (then trace where `[r4+0x20]` is populated and correct the
+> setup) — **or (B) is `dumps/devcfg.mbn` from a different build/device** than `sbl1.mbn`, so its
+> cert legitimately disagrees? Do **not** patch past the check (breaks "full TZ"/no-stub);
+> resolve it. Likely (A): `0xc` is a plausible real devcfg SW_ID and `5` looks like the array
+> index, so the next concrete task is to trace the origin of the expected `[r4+0x20]`.
 
 **Next session, step 3 — fix the devcfg slot.** Determine the embedded id/version of each
 `dumps/*.mbn` and which one carries `5` for SBL1's devcfg slot: (a) is `dumps/devcfg.mbn`
