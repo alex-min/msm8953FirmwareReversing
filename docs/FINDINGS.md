@@ -4504,13 +4504,35 @@ crash/reset stub `0x002244bc`. Verified with `gdb-multiarch`:
   already parked at `0x2244dc`.
 
 So SBL1 finishes cleanly but its final control transfer to APPSBL (aboot) does not happen — it
-lands in the reset/park stub. This is the next wall, and it is squarely on-goal (abl boot).
-**Next:** find SBL1's post-`End` hand-control path (the function after the stat prints that
-should jump to `0x8f600000`) and why it diverts to `0x2244bc`/`0x2244dc` — likely the MMU
-teardown / mode or EL transition for entering aboot non-secure, or a monitor/TZ call the
-emulation doesn't complete. Trace from the stat-print site forward (the boot-log "End"/stat
-function) with the `stepi;continue` technique; do not stub the jump. Then: aboot runs → USB →
-fastboot.
+lands in a deliberate spin. The park is a small routine SBL1 copies to RAM and runs uncached
+(read live at `0x002244c0`):
+```
+0x2244c0  movs r0,#1 ; blx 0x224464            ; (cache/MMU teardown helper)
+0x2244c6  ldr r0,[pc] ; ldr r1,[r0] ; bic r1,#0x3e400000 ; bic r1,#0xc0000000 ; str r1,[r0]
+0x2244d4  ldr r0,[pc] ; ldr r1,[r0] ; movs r1,#0 ; str r1,[r0]   ; clear a control reg
+0x2244dc  b .                                   ; <-- spin forever
+```
+i.e. SBL1 tears down its MMU/caches and **spins** — it does **not** branch to `0x8f600000`.
+
+> [!note] Architectural cause. The default `pbl_reset` path runs SBL1 at **secure EL1 AArch32
+> with no active EL3 monitor** (`enter_aarch32_el1` just drops the a53 from its AArch64-EL3 reset
+> into AArch32 S-EL1; `msm8953.c`). The **real TZ/QSEE monitor** (AArch64 at EL3, loaded by SBL1
+> to `0x86500000`) is only made the live EL3 monitor in the *separate* `PBL_TZ_BOOT`/`PBL_TZ_ABL`
+> modes. Entering aboot means switching to **non-secure** EL1 — a world switch only EL3 can do.
+> With no EL3 monitor live in this path, SBL1's hand-off has nowhere to go, so it parks. This is
+> the same split the earlier work hit from the other side ([[abl-boot-bypasses-tz]]: abl boots
+> non-secure under `PBL_TZ_ABL` but QSEE cold-init **stalls for lack of SBL1-provisioned SMEM**).
+>
+> **The two halves now meet.** SBL1 runs for real and provisions the state; TZ-at-EL3 can boot
+> abl non-secure. The integration task: after SBL1 reaches its park (state provisioned, TZ
+> resident at `0x86500000`), hand control to the **real TZ monitor at EL3** so QSEE cold-init
+> runs *with SBL1's genuine SMEM/state* (should no longer stall) and then erets to abl
+> non-secure — i.e. unify the `pbl_reset` (SBL1) and `PBL_TZ_ABL` (TZ+abl) paths into one run,
+> rather than resetting the CPU to the TZ entry from a clean state. Concretely: at the SBL1 park,
+> reset the a53 into its AArch64-EL3 state at the TZ entry `0x86500000` **keeping DDR/SMEM
+> intact** (TZ/QSEE/abl images and SBL1's SMEM are already in DDR), and let TZ cold-init + the
+> `PBL_TZ_ABL` trampoline carry abl. Do **not** stub the world switch. Then: abl runs → USB →
+> fastboot.
 
 **(Historical) Next session, step 3 — fix the devcfg slot.** (Now done, above.) Determine the
 embedded id/version of each
